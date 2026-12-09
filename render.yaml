@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: veglia-nanxin
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: "python3 veglia_server.py"
+    envVars:
+      - key: VEGLIA_TOKEN
+        value: nanxin0319
