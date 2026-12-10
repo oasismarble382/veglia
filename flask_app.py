@@ -16,7 +16,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "0.8.0-pa-toy-phosphene"
+VERSION = "0.8.2-pa-toy-phosphene"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
@@ -397,6 +397,13 @@ def change_points(conn, delta: int, reason: str) -> int:
     return new_pts
 
 
+@app.after_request
+def add_no_cache(response):
+    if request.path.startswith("/phosphene/api/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return response
+
+
 @app.route("/phosphene/api/overview", methods=["GET"])
 def phos_overview():
     conn = get_db()
@@ -447,7 +454,7 @@ def phos_create_task():
     desc = data.get("description", "")
     kind = data.get("kind", "daily")
     diff = data.get("difficulty", "easy")
-    pts = int(data.get("base_points", 10))
+    pts = int(data.get("base_points", 5))
     proof_type = data.get("proof_type", "text_and_image")
     deadline = data.get("deadline", "")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -462,6 +469,31 @@ def phos_create_task():
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "task_id": tid, "title": title})
+
+
+@app.route("/phosphene/api/manage_task", methods=["GET", "POST"])
+def phos_manage_task():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    action = data.get("action", "edit")
+    tid = int(data.get("task_id", 0))
+    conn = get_db()
+    c = conn.cursor()
+    if action == "delete":
+        c.execute("DELETE FROM tasks WHERE id=?", (tid,))
+    elif action == "edit":
+        if "base_points" in data:
+            c.execute("UPDATE tasks SET base_points=? WHERE id=?", (int(data.get("base_points")), tid))
+        if "difficulty" in data:
+            c.execute("UPDATE tasks SET difficulty=? WHERE id=?", (data.get("difficulty"), tid))
+        if "title" in data:
+            c.execute("UPDATE tasks SET title=? WHERE id=?", (data.get("title"), tid))
+        if "description" in data:
+            c.execute("UPDATE tasks SET description=? WHERE id=?", (data.get("description"), tid))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
 
 
 @app.route("/phosphene/api/submit_task", methods=["POST"])
@@ -629,7 +661,7 @@ function switchTab(name, el){
   });
 }
 async function load(){
-  const r = await fetch('/phosphene/api/overview');
+  const r = await fetch('/phosphene/api/overview?t=' + Date.now());
   state = await r.json();
   document.getElementById('pts').innerText = state.points;
   document.getElementById('stk').innerText = state.streak;
