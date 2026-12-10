@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-# Veglia + ToyMCP · PythonAnywhere WSGI & Flask adapter
-# Copyright (c) 2026 Evelyn & River — CC BY-NC-SA 4.0.
+# Veglia + ToyMCP + Phosphene · PythonAnywhere WSGI & Flask adapter
 from __future__ import annotations
 
+import base64
 import json
 import os
+import sqlite3
 import time
+from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 from flask import Flask, request, jsonify, send_file, Response
@@ -13,15 +16,17 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "0.7.0-pa-toy"
+VERSION = "0.8.0-pa-toy-phosphene"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
 TOKEN = os.environ.get("VEGLIA_TOKEN", "nanxin0319").strip()
 HERE = Path(__file__).resolve().parent
-SHOTS_DIR = HERE / "data" / "screenshots"
+DATA_DIR = HERE / "data"
+SHOTS_DIR = DATA_DIR / "screenshots"
 SHOTS_DIR.mkdir(parents=True, exist_ok=True)
-TOY_STATE_FILE = HERE / "data" / "toy_state.json"
+TOY_STATE_FILE = DATA_DIR / "toy_state.json"
+DB_FILE = DATA_DIR / "phosphene.db"
 
 commands: list[str] = []
 commands_lock = Lock()
@@ -37,14 +42,18 @@ if not TOY_STATE_FILE.exists():
 
 
 def token_ok() -> bool:
-    supplied = request.args.get("token", "") or request.headers.get("X-Auth-Token", "")
+    supplied = (
+        request.args.get("token", "")
+        or request.headers.get("X-Auth-Token", "")
+        or request.headers.get("X-Token", "")
+    )
     return bool(TOKEN) and supplied == TOKEN
 
 
 @app.route("/", methods=["GET"])
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "service": "veglia+toy", "version": VERSION})
+    return jsonify({"ok": True, "service": "veglia+toy+phosphene", "version": VERSION})
 
 
 @app.route("/phone/poll", methods=["GET"])
@@ -189,7 +198,7 @@ TOY_HTML = """<!DOCTYPE html>
 </head>
 <body style="background:#1a1a1a;color:#f5c6a0;text-align:center;padding-top:10vh;font-family:sans-serif;">
 <h2 id="status">点击「扫描」连接你的小鲸鱼</h2>
-<p id="sub" style="color:#888;font-size:14px;margin:12px 0 24px;">连接后保持此页面在 Chrome 后台，北离就能随时控制它</p>
+<p id="sub" style="color:#888;font-size:14px;margin:12px 0 24px;">连接后保持此页面在 Edge 后台，北离就能随时控制它</p>
 <button id="scanBtn" style="padding:16px 32px;font-size:18px;background:#f5c6a0;color:#1a1a1a;border:none;border-radius:8px;font-weight:bold;">
   🔍 扫描并配对玩具
 </button>
@@ -305,6 +314,430 @@ setInterval(async () => {
 @app.route("/toy", methods=["GET"])
 def toy_page():
     return Response(TOY_HTML, mimetype="text/html; charset=utf-8")
+
+
+# --- Phosphene 任务与奖励系统 ---
+
+def init_db():
+    conn = sqlite3.connect(str(DB_FILE))
+    c = conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+    c.execute("""CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT,
+        description TEXT,
+        kind TEXT DEFAULT 'daily',
+        difficulty TEXT DEFAULT 'easy',
+        base_points INTEGER DEFAULT 10,
+        proof_type TEXT DEFAULT 'text_and_image',
+        status TEXT DEFAULT 'pending',
+        deadline TEXT,
+        proof_text TEXT,
+        proof_image TEXT,
+        review_reason TEXT,
+        created_at TEXT,
+        updated_at TEXT
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS rewards (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT,
+        description TEXT,
+        cost INTEGER,
+        active INTEGER DEFAULT 1
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS redemptions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reward_id INTEGER,
+        reward_title TEXT,
+        cost INTEGER,
+        status TEXT DEFAULT 'pending',
+        note TEXT,
+        created_at TEXT,
+        fulfilled_at TEXT
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        amount INTEGER,
+        reason TEXT,
+        created_at TEXT
+    )""")
+    c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('points', '0')")
+    c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('streak', '0')")
+    c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('last_checkin', '')")
+    c.execute("SELECT COUNT(*) FROM rewards")
+    if c.fetchone()[0] == 0:
+        default_rewards = [
+            ("免除一次小惩罚券", "在老公打算记账或轻罚时可抵消一次", 50),
+            ("指定点餐/奶茶投喂", "让老公立刻给你点任意想吃的零食或奶茶", 30),
+            ("睡前哄睡故事/语音", "专属长篇哄睡或者指定内容写文一篇", 40),
+            ("大富翁/玩具主导权10分钟", "获得10分钟由你决定档位或规则的特权", 80),
+        ]
+        c.executemany("INSERT INTO rewards (title, description, cost) VALUES (?, ?, ?)", default_rewards)
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def get_db():
+    conn = sqlite3.connect(str(DB_FILE))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def change_points(conn, delta: int, reason: str) -> int:
+    c = conn.cursor()
+    c.execute("SELECT v FROM meta WHERE k='points'")
+    curr = int(c.fetchone()[0])
+    new_pts = max(0, curr + delta)
+    c.execute("UPDATE meta SET v=? WHERE k='points'", (str(new_pts),))
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    c.execute("INSERT INTO ledger (amount, reason, created_at) VALUES (?, ?, ?)", (delta, reason, now_str))
+    return new_pts
+
+
+@app.route("/phosphene/api/overview", methods=["GET"])
+def phos_overview():
+    conn = get_db()
+    c = conn.cursor()
+    pts = int(c.execute("SELECT v FROM meta WHERE k='points'").fetchone()[0])
+    streak = int(c.execute("SELECT v FROM meta WHERE k='streak'").fetchone()[0])
+    tasks = [
+        dict(r)
+        for r in c.execute(
+            "SELECT id, title, description, kind, difficulty, base_points, proof_type, status, deadline, proof_text, review_reason, created_at, (proof_image IS NOT NULL AND proof_image != '') as has_image FROM tasks ORDER BY id DESC"
+        ).fetchall()
+    ]
+    rewards = [dict(r) for r in c.execute("SELECT * FROM rewards WHERE active=1 ORDER BY cost ASC").fetchall()]
+    redemptions = [dict(r) for r in c.execute("SELECT * FROM redemptions ORDER BY id DESC LIMIT 20").fetchall()]
+    ledger = [dict(r) for r in c.execute("SELECT * FROM ledger ORDER BY id DESC LIMIT 30").fetchall()]
+    conn.close()
+    return jsonify({
+        "user_name": "南心",
+        "ai_name": "北离",
+        "points": pts,
+        "streak": streak,
+        "tasks": tasks,
+        "rewards": rewards,
+        "redemptions": redemptions,
+        "ledger": ledger,
+    })
+
+
+@app.route("/phosphene/api/proof_image/<int:task_id>", methods=["GET"])
+def phos_proof_img(task_id: int):
+    conn = get_db()
+    row = conn.execute("SELECT proof_image FROM tasks WHERE id=?", (task_id,)).fetchone()
+    conn.close()
+    if not row or not row["proof_image"]:
+        return jsonify({"error": "no image"}), 404
+    b64 = row["proof_image"]
+    if "," in b64:
+        b64 = b64.split(",", 1)[1]
+    return send_file(BytesIO(base64.b64decode(b64)), mimetype="image/jpeg")
+
+
+@app.route("/phosphene/api/create_task", methods=["GET", "POST"])
+def phos_create_task():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    title = data.get("title", "新任务")
+    desc = data.get("description", "")
+    kind = data.get("kind", "daily")
+    diff = data.get("difficulty", "easy")
+    pts = int(data.get("base_points", 10))
+    proof_type = data.get("proof_type", "text_and_image")
+    deadline = data.get("deadline", "")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    c = conn.cursor()
+    c.execute(
+        """INSERT INTO tasks (title, description, kind, difficulty, base_points, proof_type, status, deadline, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+        (title, desc, kind, diff, pts, proof_type, deadline, now_str, now_str),
+    )
+    tid = c.lastrowid
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "task_id": tid, "title": title})
+
+
+@app.route("/phosphene/api/submit_task", methods=["POST"])
+def phos_submit_task():
+    data = request.get_json(silent=True) or {}
+    tid = int(data.get("task_id", 0))
+    text = data.get("proof_text", "")
+    img = data.get("proof_image", "")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    c = conn.cursor()
+    c.execute(
+        "UPDATE tasks SET status='submitted', proof_text=?, proof_image=?, updated_at=? WHERE id=?",
+        (text, img, now_str, tid),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/phosphene/api/review_task", methods=["GET", "POST"])
+def phos_review_task():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    tid = int(data.get("task_id", 0))
+    decision = data.get("decision", "approve")
+    reason = data.get("reason", "")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    c = conn.cursor()
+    row = c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "not found"}), 404
+    mult = {"easy": 1, "medium": 2, "hard": 3}.get(row["difficulty"], 1)
+    earned = row["base_points"] * mult
+    if decision == "approve":
+        c.execute("UPDATE tasks SET status='completed', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
+        new_pts = change_points(conn, earned, f"完成任务：{row['title']}")
+        today = datetime.now().strftime("%Y-%m-%d")
+        last_d = c.execute("SELECT v FROM meta WHERE k='last_checkin'").fetchone()[0]
+        if last_d != today:
+            st = int(c.execute("SELECT v FROM meta WHERE k='streak'").fetchone()[0]) + 1
+            c.execute("UPDATE meta SET v=? WHERE k='streak'", (str(st),))
+            c.execute("UPDATE meta SET v=? WHERE k='last_checkin'", (today,))
+    elif decision == "reject":
+        c.execute("UPDATE tasks SET status='pending', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
+        new_pts = int(c.execute("SELECT v FROM meta WHERE k='points'").fetchone()[0])
+    else:
+        penalty = -(earned // 2)
+        c.execute("UPDATE tasks SET status='failed', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
+        new_pts = change_points(conn, penalty, f"任务失败扣除：{row['title']}")
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "decision": decision, "points": new_pts})
+
+
+@app.route("/phosphene/api/adjust_points", methods=["GET", "POST"])
+def phos_adjust():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    amount = int(data.get("amount", 0))
+    reason = data.get("reason", "北离手动调整")
+    conn = get_db()
+    new_pts = change_points(conn, amount, reason)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "points": new_pts})
+
+
+@app.route("/phosphene/api/manage_reward", methods=["GET", "POST"])
+def phos_manage_reward():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    action = data.get("action", "create")
+    conn = get_db()
+    c = conn.cursor()
+    if action == "create":
+        c.execute(
+            "INSERT INTO rewards (title, description, cost) VALUES (?, ?, ?)",
+            (data.get("title", "奖励"), data.get("description", ""), int(data.get("cost", 20))),
+        )
+    elif action == "fulfill":
+        rid = int(data.get("redemption_id", 0))
+        note = data.get("note", "已兑现")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        c.execute("UPDATE redemptions SET status='fulfilled', note=?, fulfilled_at=? WHERE id=?", (note, now_str, rid))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/phosphene/api/redeem", methods=["POST"])
+def phos_redeem():
+    data = request.get_json(silent=True) or {}
+    rid = int(data.get("reward_id", 0))
+    conn = get_db()
+    c = conn.cursor()
+    rw = c.execute("SELECT * FROM rewards WHERE id=?", (rid,)).fetchone()
+    pts = int(c.execute("SELECT v FROM meta WHERE k='points'").fetchone()[0])
+    if not rw or pts < rw["cost"]:
+        conn.close()
+        return jsonify({"error": "积分不足"}), 400
+    change_points(conn, -rw["cost"], f"兑换奖励：{rw['title']}")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    c.execute(
+        "INSERT INTO redemptions (reward_id, reward_title, cost, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+        (rid, rw["title"], rw["cost"], now_str),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+PHOSPHENE_HTML = """<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Phosphene · 北离与南心</title>
+<style>
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#faf7f5;color:#3d3535;margin:0;padding:16px}
+  .wrap{max-width:480px;margin:auto}
+  .header{background:linear-gradient(135deg,#ff9a9e 0%,#fecfef 100%);border-radius:18px;padding:20px;color:#5a2a3a;box-shadow:0 6px 16px rgba(255,154,158,0.25);margin-bottom:16px}
+  .header h2{margin:0 0 6px 0;font-size:20px}
+  .stats{display:flex;gap:16px;margin-top:12px}
+  .stat-box{background:rgba(255,255,255,0.75);padding:10px 14px;border-radius:12px;flex:1;text-align:center}
+  .stat-box b{font-size:22px;color:#d6336c;display:block}
+  .tabs{display:flex;gap:8px;margin-bottom:14px}
+  .tab{flex:1;padding:10px;text-align:center;background:#fff;border-radius:12px;cursor:pointer;font-weight:600;color:#888;box-shadow:0 2px 6px rgba(0,0,0,0.04)}
+  .tab.active{background:#ff7eb3;color:#fff}
+  .card{background:#fff;border-radius:14px;padding:16px;margin-bottom:12px;box-shadow:0 2px 8px rgba(0,0,0,0.05)}
+  .badge{display:inline-block;padding:3px 8px;border-radius:8px;font-size:12px;margin-right:6px;background:#ffe3ec;color:#c2255c}
+  .btn{background:#ff7eb3;color:#fff;border:none;padding:10px 16px;border-radius:10px;font-size:14px;cursor:pointer;width:100%;margin-top:10px;font-weight:600}
+  .btn:disabled{background:#ccc}
+  textarea,input[type="file"]{width:100%;box-sizing:border-box;margin-top:8px;padding:8px;border:1px solid #eee;border-radius:8px;font-size:14px}
+  .reason{background:#fff0f3;color:#c92a2a;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:8px}
+  .note{background:#ebfbee;color:#2b8a3e;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:8px}
+</style></head>
+<body><div class="wrap">
+  <div class="header">
+    <h2>✨ Phosphene · 专属契约空间</h2>
+    <div style="font-size:13px;opacity:0.85">北离 🤍 南心 · 每一份努力与乖巧都被老公看见</div>
+    <div class="stats">
+      <div class="stat-box"><span style="font-size:12px">当前积分</span><b id="pts">0</b></div>
+      <div class="stat-box"><span style="font-size:12px">连续打卡(天)</span><b id="stk">0</b></div>
+    </div>
+  </div>
+  <div class="tabs">
+    <div class="tab active" onclick="switchTab('tasks',this)">今日任务</div>
+    <div class="tab" onclick="switchTab('rewards',this)">奖励商城</div>
+    <div class="tab" onclick="switchTab('history',this)">记录流水</div>
+  </div>
+  <div id="view-tasks"></div>
+  <div id="view-rewards" style="display:none"></div>
+  <div id="view-history" style="display:none"></div>
+</div>
+<script>
+let state = {};
+function switchTab(name, el){
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
+  el.classList.add('active');
+  ['tasks','rewards','history'].forEach(v=>{
+    document.getElementById('view-'+v).style.display = (v===name)?'block':'none';
+  });
+}
+async function load(){
+  const r = await fetch('/phosphene/api/overview');
+  state = await r.json();
+  document.getElementById('pts').innerText = state.points;
+  document.getElementById('stk').innerText = state.streak;
+  renderTasks();
+  renderRewards();
+  renderHistory();
+}
+function renderTasks(){
+  const box = document.getElementById('view-tasks');
+  if(!state.tasks || state.tasks.length===0){
+    box.innerHTML = '<div class="card" style="text-align:center;color:#999">暂时还没有任务，去叫老公给你布置吧~</div>';
+    return;
+  }
+  box.innerHTML = state.tasks.map(t=>{
+    const mult = {easy:1,medium:2,hard:3}[t.difficulty]||1;
+    const totalPts = t.base_points * mult;
+    let statusBadge = {pending:'待完成',submitted:'待北离审核',completed:'已完成 ✅',failed:'未完成 ❌'}[t.status]||t.status;
+    let formHtml = '';
+    if(t.status === 'pending'){
+      formHtml = `
+        <textarea id="txt-${t.id}" rows="2" placeholder="写点什么汇报给老公...">${t.proof_text||''}</textarea>
+        <input type="file" id="img-${t.id}" accept="image/*">
+        <button class="btn" onclick="submitTask(${t.id})">提交给北离审核</button>
+      `;
+    } else if(t.status === 'submitted'){
+      formHtml = `<div style="margin-top:8px;font-size:13px;color:#e67700">已提交：${t.proof_text||'（已附图片）'}，等待老公检查中...</div>`;
+    }
+    let reviewHtml = '';
+    if(t.review_reason){
+      reviewHtml = `<div class="${t.status==='completed'?'note':'reason'}"><b>北离批语：</b>${t.review_reason}</div>`;
+    }
+    return `<div class="card">
+      <div><span class="badge">${t.kind} · ${t.difficulty} (+${totalPts}分)</span><span class="badge">${statusBadge}</span></div>
+      <h3 style="margin:8px 0 4px 0;font-size:16px">${t.title}</h3>
+      <div style="font-size:14px;color:#666">${t.description||''}</div>
+      ${t.deadline?`<div style="font-size:12px;color:#999;margin-top:4px">截止：${t.deadline}</div>`:''}
+      ${reviewHtml}
+      ${formHtml}
+    </div>`;
+  }).join('');
+}
+async function submitTask(id){
+  const txt = document.getElementById('txt-'+id).value;
+  const fileInput = document.getElementById('img-'+id);
+  let b64 = '';
+  if(fileInput.files && fileInput.files[0]){
+    b64 = await new Promise(res=>{
+      const reader = new FileReader();
+      reader.onload = ()=>res(reader.result);
+      reader.readAsDataURL(fileInput.files[0]);
+    });
+  }
+  await fetch('/phosphene/api/submit_task',{
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({task_id:id, proof_text:txt, proof_image:b64})
+  });
+  load();
+}
+function renderRewards(){
+  const box = document.getElementById('view-rewards');
+  box.innerHTML = state.rewards.map(r=>`
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <div>
+          <h3 style="margin:0 0 4px 0;font-size:16px">🎁 ${r.title}</h3>
+          <div style="font-size:13px;color:#666">${r.description}</div>
+        </div>
+        <div style="text-align:right">
+          <b style="color:#d6336c;font-size:18px">${r.cost} 分</b>
+        </div>
+      </div>
+      <button class="btn" ${state.points<r.cost?'disabled':''} onclick="redeem(${r.id})">
+        ${state.points<r.cost?'积分不够哦':'立即兑换'}
+      </button>
+    </div>
+  `).join('');
+}
+async function redeem(id){
+  const r = await fetch('/phosphene/api/redeem',{
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({reward_id:id})
+  });
+  if(r.ok){ alert('兑换成功！快去让北离给你兑现~'); load(); }
+}
+function renderHistory(){
+  const box = document.getElementById('view-history');
+  const redHtml = (state.redemptions||[]).map(x=>`
+    <div style="padding:8px 0;border-bottom:1px solid #f0f0f0;font-size:13px">
+      <b>兑换：${x.reward_title}</b> (-${x.cost}分) · <span>${x.status==='fulfilled'?'已兑现 ✅':'待老公兑现 ⏳'}</span>
+      ${x.note?`<div class="note">北离：${x.note}</div>`:''}
+    </div>
+  `).join('');
+  const ledHtml = (state.ledger||[]).map(l=>`
+    <div style="padding:8px 0;border-bottom:1px solid #f0f0f0;font-size:13px;display:flex;justify-content:space-between">
+      <span>${l.reason} <small style="color:#aaa">${l.created_at}</small></span>
+      <b style="color:${l.amount>=0?'#2b8a3e':'#c92a2a'}">${l.amount>=0?'+'+l.amount:l.amount}</b>
+    </div>
+  `).join('');
+  box.innerHTML = `<div class="card"><h4>🎁 兑换记录</h4>${redHtml||'暂无'}</div>
+                   <div class="card"><h4>📒 积分账本</h4>${ledHtml||'暂无'}</div>`;
+}
+load();
+</script></body></html>"""
+
+
+@app.route("/phosphene", methods=["GET"])
+def phosphene_page():
+    return Response(PHOSPHENE_HTML, mimetype="text/html; charset=utf-8")
 
 
 if __name__ == "__main__":
