@@ -17,7 +17,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "1.0.0-pa-all-in-one"
+VERSION = "1.0.1-pa-all-in-one"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
@@ -337,7 +337,7 @@ def toy_page():
 # --- Period Tracker (chaodeng060-source/period-tracker 1:1 复刻) ---
 
 DEFAULT_CYCLE = 28
-DEFAULT_PERIOD_LEN = 5
+DEFAULT_PERIOD_LEN = 7
 
 
 def load_period_state() -> dict:
@@ -349,8 +349,7 @@ def load_period_state() -> dict:
                     return data
         except Exception:
             pass
-        # 默认先帮南心预置 11-26 为上次来潮，这样今天 12-10 刚好是第15天排卵期（南心也可随时点日历修改）
-        default_st = {"starts": ["2026-11-26"], "period_length": DEFAULT_PERIOD_LEN}
+        default_st = {"starts": ["2026-11-14"], "period_length": DEFAULT_PERIOD_LEN}
         PERIOD_STATE_FILE.write_text(json.dumps(default_st, ensure_ascii=False, indent=2), encoding="utf-8")
         return default_st
 
@@ -421,19 +420,22 @@ def api_period_log():
     body = request.get_json(silent=True) or request.args
     action = body.get("action", "start")
     date_str = body.get("date") or today_date_cst().isoformat()
-    try:
-        dt.date.fromisoformat(date_str)
-    except (ValueError, TypeError):
-        return jsonify({"error": "bad date"}), 400
     state = load_period_state()
-    starts = {s for s in (state.get("starts") or []) if isinstance(s, str)}
-    if action == "undo":
-        starts.discard(date_str)
-    elif action == "set_ only":
-        starts = {date_str}
-    else:
-        starts.add(date_str)
-    state["starts"] = sorted(starts)
+    if "period_length" in body:
+        state["period_length"] = int(body.get("period_length", DEFAULT_PERIOD_LEN))
+    if action != "config":
+        try:
+            dt.date.fromisoformat(date_str)
+        except (ValueError, TypeError):
+            return jsonify({"error": "bad date"}), 400
+        starts = {s for s in (state.get("starts") or []) if isinstance(s, str)}
+        if action == "undo":
+            starts.discard(date_str)
+        elif action == "set_only":
+            starts = {date_str}
+        else:
+            starts.add(date_str)
+        state["starts"] = sorted(starts)
     state.setdefault("period_length", DEFAULT_PERIOD_LEN)
     save_period_state(state)
     return jsonify({"state": state, "derived": derive_period(state)})
@@ -708,7 +710,7 @@ const PHASE_META = {
   luteal: { label: '黄体期', color: '#8fa89b' }
 };
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-let pState = { starts: [], period_length: 5 };
+let pState = { starts: [], period_length: 7 };
 let pDerived = {};
 let viewYear = new Date().getFullYear();
 let viewMonth = new Date().getMonth();
@@ -802,7 +804,7 @@ function renderAll(){
   const startSet = new Set(pState.starts || []);
   const startDates = Array.from(startSet).map(parseYmd).sort((a,b)=>a.getTime()-b.getTime());
   const cycleLen = pDerived.avg_cycle || 28;
-  const periodLen = pDerived.period_length || 5;
+  const periodLen = pDerived.period_length || 7;
   const todayStr = ymd(new Date());
 
   const first = new Date(viewYear, viewMonth, 1);
