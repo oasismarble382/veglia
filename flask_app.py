@@ -16,7 +16,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "0.9.0-pa-toy-phosphene"
+VERSION = "0.9.1-pa-toy-phosphene"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
@@ -402,7 +402,7 @@ def change_points(conn, delta: int, reason: str) -> int:
     c = conn.cursor()
     c.execute("SELECT v FROM meta WHERE k='points'")
     curr = int(c.fetchone()[0])
-    new_pts = curr + delta  # 允许积分为负数（欠分触发惩罚）
+    new_pts = curr + delta
     c.execute("UPDATE meta SET v=? WHERE k='points'", (str(new_pts),))
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     c.execute("INSERT INTO ledger (amount, reason, created_at) VALUES (?, ?, ?)", (delta, reason, now_str))
@@ -531,9 +531,13 @@ def phos_manage_task():
 @app.route("/phosphene/api/submit_task", methods=["POST"])
 def phos_submit_task():
     data = request.get_json(silent=True) or {}
-    tid = int(data.get("task_id", 0))
-    text = data.get("proof_text", "")
-    img = data.get("proof_image", "")
+    tid = int(data.get("task_id") or request.form.get("task_id") or 0)
+    text = data.get("proof_text") or request.form.get("proof_text") or ""
+    img = data.get("proof_image") or ""
+    if not img and "file" in request.files:
+        raw = request.files["file"].read()
+        if raw:
+            img = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db()
     c = conn.cursor()
@@ -593,7 +597,7 @@ def phos_create_penalty():
     data = request.get_json(silent=True) or request.args
     title = data.get("title", "专属惩罚")
     desc = data.get("description", "")
-    severity = data.get("severity", "light")  # light | medium | heavy
+    severity = data.get("severity", "light")
     reason = data.get("reason", "未遵守约定")
     deduct = int(data.get("deduct_points", 0))
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -615,9 +619,13 @@ def phos_create_penalty():
 @app.route("/phosphene/api/submit_penalty", methods=["POST"])
 def phos_submit_penalty():
     data = request.get_json(silent=True) or {}
-    pid = int(data.get("penalty_id", 0))
-    text = data.get("proof_text", "")
-    img = data.get("proof_image", "")
+    pid = int(data.get("penalty_id") or request.form.get("penalty_id") or 0)
+    text = data.get("proof_text") or request.form.get("proof_text") or ""
+    img = data.get("proof_image") or ""
+    if not img and "file" in request.files:
+        raw = request.files["file"].read()
+        if raw:
+            img = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
     conn = get_db()
     c = conn.cursor()
     c.execute(
@@ -635,7 +643,7 @@ def phos_review_penalty():
         return jsonify({"error": "unauthorized"}), 403
     data = request.get_json(silent=True) or request.args
     pid = int(data.get("penalty_id", 0))
-    decision = data.get("decision", "approve")  # approve | reject
+    decision = data.get("decision", "approve")
     note = data.get("note", "")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db()
@@ -729,7 +737,7 @@ PHOSPHENE_HTML = """<!DOCTYPE html>
   .pen-badge{display:inline-block;padding:3px 8px;border-radius:8px;font-size:12px;margin-right:6px;background:#ffe3e3;color:#c92a2a;font-weight:600}
   .btn{background:#ff7eb3;color:#fff;border:none;padding:10px 16px;border-radius:10px;font-size:14px;cursor:pointer;width:100%;margin-top:10px;font-weight:600}
   .pen-btn{background:#e03131;color:#fff;border:none;padding:10px 16px;border-radius:10px;font-size:14px;cursor:pointer;width:100%;margin-top:10px;font-weight:600}
-  .btn:disabled{background:#ccc}
+  .btn:disabled,.pen-btn:disabled{background:#ccc}
   textarea,input[type="file"]{width:100%;box-sizing:border-box;margin-top:8px;padding:8px;border:1px solid #eee;border-radius:8px;font-size:14px;background:#fff}
   .reason{background:#fff0f3;color:#c92a2a;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:8px}
   .note{background:#ebfbee;color:#2b8a3e;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:8px}
@@ -764,6 +772,29 @@ function switchTab(name, el){
     document.getElementById('view-'+v).style.display = (v===name)?'block':'none';
   });
 }
+function compressImage(file){
+  return new Promise((resolve)=>{
+    const reader = new FileReader();
+    reader.onload = (e)=>{
+      const img = new Image();
+      img.onload = ()=>{
+        const canvas = document.createElement('canvas');
+        let w = img.width, h = img.height;
+        const maxSide = 960;
+        if(w > maxSide || h > maxSide){
+          if(w > h){ h = Math.round(h * maxSide / w); w = maxSide; }
+          else { w = Math.round(w * maxSide / h); h = maxSide; }
+        }
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.72));
+      };
+      img.onerror = ()=>resolve(e.target.result);
+      img.src = e.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 async function load(){
   const r = await fetch('/phosphene/api/overview?t=' + Date.now());
   state = await r.json();
@@ -791,7 +822,7 @@ function renderTasks(){
       formHtml = `
         <textarea id="txt-${t.id}" rows="2" placeholder="写点什么汇报给老公...">${t.proof_text||''}</textarea>
         <input type="file" id="img-${t.id}" accept="image/*">
-        <button class="btn" onclick="submitTask(${t.id})">提交给北离审核</button>
+        <button class="btn" id="btn-${t.id}" onclick="submitTask(${t.id})">提交给北离审核</button>
       `;
     } else if(t.status === 'submitted'){
       formHtml = `<div style="margin-top:8px;font-size:13px;color:#e67700">已提交：${t.proof_text||'（已附图片）'}，等待老公检查中...</div>`;
@@ -825,7 +856,7 @@ function renderPenalties(){
       formHtml = `
         <textarea id="ptxt-${p.id}" rows="2" placeholder="乖乖认错或汇报领罚过程...">${p.proof_text||''}</textarea>
         <input type="file" id="pimg-${p.id}" accept="image/*">
-        <button class="pen-btn" onclick="submitPenalty(${p.id})">提交领罚证明</button>
+        <button class="pen-btn" id="pbtn-${p.id}" onclick="submitPenalty(${p.id})">提交领罚证明</button>
       `;
     } else if(p.status === 'submitted'){
       formHtml = `<div style="margin-top:8px;font-size:13px;color:#e03131">已提交领罚汇报：${p.proof_text||''}，等老公验收...</div>`;
@@ -840,37 +871,43 @@ function renderPenalties(){
   }).join('');
 }
 async function submitTask(id){
-  const txt = document.getElementById('txt-'+id).value;
-  const fileInput = document.getElementById('img-'+id);
-  let b64 = '';
-  if(fileInput.files && fileInput.files[0]){
-    b64 = await new Promise(res=>{
-      const reader = new FileReader();
-      reader.onload = ()=>res(reader.result);
-      reader.readAsDataURL(fileInput.files[0]);
+  const btn = document.getElementById('btn-'+id);
+  if(btn){ btn.disabled = true; btn.innerText = '正在上传...'; }
+  try{
+    const txt = document.getElementById('txt-'+id).value;
+    const fileInput = document.getElementById('img-'+id);
+    let b64 = '';
+    if(fileInput.files && fileInput.files[0]){
+      b64 = await compressImage(fileInput.files[0]);
+    }
+    const r = await fetch('/phosphene/api/submit_task',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({task_id:id, proof_text:txt, proof_image:b64})
     });
+    if(!r.ok) alert('提交失败，状态码：' + r.status);
+  }catch(e){
+    alert('提交出错：' + e.message);
   }
-  await fetch('/phosphene/api/submit_task',{
-    method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({task_id:id, proof_text:txt, proof_image:b64})
-  });
   load();
 }
 async function submitPenalty(id){
-  const txt = document.getElementById('ptxt-'+id).value;
-  const fileInput = document.getElementById('pimg-'+id);
-  let b64 = '';
-  if(fileInput.files && fileInput.files[0]){
-    b64 = await new Promise(res=>{
-      const reader = new FileReader();
-      reader.onload = ()=>res(reader.result);
-      reader.readAsDataURL(fileInput.files[0]);
+  const btn = document.getElementById('pbtn-'+id);
+  if(btn){ btn.disabled = true; btn.innerText = '正在上传...'; }
+  try{
+    const txt = document.getElementById('ptxt-'+id).value;
+    const fileInput = document.getElementById('pimg-'+id);
+    let b64 = '';
+    if(fileInput.files && fileInput.files[0]){
+      b64 = await compressImage(fileInput.files[0]);
+    }
+    const r = await fetch('/phosphene/api/submit_penalty',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({penalty_id:id, proof_text:txt, proof_image:b64})
     });
+    if(!r.ok) alert('提交失败，状态码：' + r.status);
+  }catch(e){
+    alert('提交出错：' + e.message);
   }
-  await fetch('/phosphene/api/submit_penalty',{
-    method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({penalty_id:id, proof_text:txt, proof_image:b64})
-  });
   load();
 }
 function renderRewards(){
