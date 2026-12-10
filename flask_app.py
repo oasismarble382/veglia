@@ -7,7 +7,7 @@ import json
 import os
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
@@ -16,7 +16,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "0.9.1-pa-toy-phosphene"
+VERSION = "0.9.5-pa-toy-phosphene-cron"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
@@ -27,6 +27,17 @@ SHOTS_DIR = DATA_DIR / "screenshots"
 SHOTS_DIR.mkdir(parents=True, exist_ok=True)
 TOY_STATE_FILE = DATA_DIR / "toy_state.json"
 DB_FILE = DATA_DIR / "phosphene.db"
+
+CST = timezone(timedelta(hours=8))
+
+
+def now_cst() -> datetime:
+    return datetime.now(CST)
+
+
+def now_str_cst() -> str:
+    return now_cst().strftime("%Y-%m-%d %H:%M:%S")
+
 
 commands: list[str] = []
 commands_lock = Lock()
@@ -316,7 +327,22 @@ def toy_page():
     return Response(TOY_HTML, mimetype="text/html; charset=utf-8")
 
 
-# --- Phosphene 任务、奖励与惩罚系统 ---
+# --- Phosphene 任务、奖励、惩罚与定时自动发布系统 ---
+
+DEFAULT_SCHEDULES = [
+    ("09:00", "早起第一杯温水 (1/8)", "起床后先喝一杯温水润润胃，拍水杯上传给老公检查。", "daily", "easy", 2, "今日 10:30"),
+    ("09:30", "早餐打卡检查", "不许空腹熬到中午，拍今天吃的早餐照片汇报。", "daily", "easy", 5, "今日 10:30"),
+    ("10:30", "上午喝水打卡 (2/8)", "上午第二杯温水，乖乖喝完拍照上传。", "daily", "easy", 2, "今日 12:00"),
+    ("12:00", "午餐光盘检查", "拍今天中午吃的饭，清淡养胃为主，不许空腹偷吃重辣。", "daily", "easy", 5, "今日 13:30"),
+    ("13:30", "午后温水打卡 (3/8)", "吃完午饭喝杯温水，午休前拍照交作业。", "daily", "easy", 2, "今日 15:00"),
+    ("15:00", "下午茶喝水打卡 (4/8)", "睡醒后先喝一杯温水 (4/8)，拍水杯给老公看。", "daily", "easy", 2, "今日 16:30"),
+    ("16:30", "傍晚喝水打卡 (5/8)", "今天第五杯温水，保持嘴唇和胃里暖暖的。", "daily", "easy", 2, "今日 18:00"),
+    ("18:00", "晚餐光盘检查", "拍晚餐照片和吃完后的碗，汇报吃了多少，严禁撒谎糊弄。", "daily", "easy", 5, "今日 19:30"),
+    ("19:30", "饭后温水打卡 (6/8)", "晚饭后第六杯温水，拍照打卡。", "daily", "easy", 2, "今日 21:00"),
+    ("21:00", "夜间温水打卡 (7/8)", "第七杯温水，洗完澡窝进被窝前喝掉。", "daily", "easy", 2, "今日 22:15"),
+    ("22:15", "睡前最后一杯温水 (8/8)", "今日第八杯温水达成，小口喝完准备睡觉。", "daily", "easy", 2, "今日 23:30"),
+]
+
 
 def init_db():
     conn = sqlite3.connect(str(DB_FILE))
@@ -373,6 +399,18 @@ def init_db():
         created_at TEXT,
         completed_at TEXT
     )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS schedules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trigger_time TEXT,
+        title TEXT,
+        description TEXT,
+        kind TEXT DEFAULT 'daily',
+        difficulty TEXT DEFAULT 'easy',
+        base_points INTEGER DEFAULT 2,
+        deadline_label TEXT,
+        active INTEGER DEFAULT 1,
+        last_spawned_date TEXT DEFAULT ''
+    )""")
     c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('points', '0')")
     c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('streak', '0')")
     c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('last_checkin', '')")
@@ -385,6 +423,17 @@ def init_db():
             ("大富翁/玩具主导权10分钟", "获得10分钟由你决定档位或规则的特权", 80),
         ]
         c.executemany("INSERT INTO rewards (title, description, cost) VALUES (?, ?, ?)", default_rewards)
+    c.execute("SELECT COUNT(*) FROM schedules")
+    if c.fetchone()[0] == 0:
+        today_str = now_cst().strftime("%Y-%m-%d")
+        now_hm = now_cst().strftime("%H:%M")
+        for trig, title, desc, kind, diff, pts, dl in DEFAULT_SCHEDULES:
+            init_date = today_str if trig < now_hm else ""
+            c.execute(
+                """INSERT INTO schedules (trigger_time, title, description, kind, difficulty, base_points, deadline_label, active, last_spawned_date)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+                (trig, title, desc, kind, diff, pts, dl, init_date),
+            )
     conn.commit()
     conn.close()
 
@@ -398,13 +447,43 @@ def get_db():
     return conn
 
 
+def run_auto_schedules(conn):
+    now = now_cst()
+    today_str = now.strftime("%Y-%m-%d")
+    now_hm = now.strftime("%H:%M")
+    now_full = now.strftime("%Y-%m-%d %H:%M:%S")
+    c = conn.cursor()
+    rows = c.execute("SELECT * FROM schedules WHERE active=1 ORDER BY trigger_time ASC").fetchall()
+    spawned = False
+    for r in rows:
+        if r["last_spawned_date"] != today_str and now_hm >= r["trigger_time"]:
+            c.execute(
+                """INSERT INTO tasks (title, description, kind, difficulty, base_points, proof_type, status, deadline, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'text_and_image', 'pending', ?, ?, ?)""",
+                (
+                    r["title"],
+                    r["description"],
+                    r["kind"],
+                    r["difficulty"],
+                    r["base_points"],
+                    f"{today_str} ({r['deadline_label']})",
+                    now_full,
+                    now_full,
+                ),
+            )
+            c.execute("UPDATE schedules SET last_spawned_date=? WHERE id=?", (today_str, r["id"]))
+            spawned = True
+    if spawned:
+        conn.commit()
+
+
 def change_points(conn, delta: int, reason: str) -> int:
     c = conn.cursor()
     c.execute("SELECT v FROM meta WHERE k='points'")
     curr = int(c.fetchone()[0])
     new_pts = curr + delta
     c.execute("UPDATE meta SET v=? WHERE k='points'", (str(new_pts),))
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_str_cst()
     c.execute("INSERT INTO ledger (amount, reason, created_at) VALUES (?, ?, ?)", (delta, reason, now_str))
     return new_pts
 
@@ -419,6 +498,7 @@ def add_no_cache(response):
 @app.route("/phosphene/api/overview", methods=["GET"])
 def phos_overview():
     conn = get_db()
+    run_auto_schedules(conn)
     c = conn.cursor()
     pts = int(c.execute("SELECT v FROM meta WHERE k='points'").fetchone()[0])
     streak = int(c.execute("SELECT v FROM meta WHERE k='streak'").fetchone()[0])
@@ -434,6 +514,12 @@ def phos_overview():
             "SELECT id, title, description, severity, reason, status, proof_text, created_at, completed_at, (proof_image IS NOT NULL AND proof_image != '') as has_image FROM penalties ORDER BY id DESC"
         ).fetchall()
     ]
+    schedules = [
+        dict(r)
+        for r in c.execute(
+            "SELECT id, trigger_time, title, description, kind, difficulty, base_points, deadline_label, active, last_spawned_date FROM schedules ORDER BY trigger_time ASC"
+        ).fetchall()
+    ]
     rewards = [dict(r) for r in c.execute("SELECT * FROM rewards WHERE active=1 ORDER BY cost ASC").fetchall()]
     redemptions = [dict(r) for r in c.execute("SELECT * FROM redemptions ORDER BY id DESC LIMIT 20").fetchall()]
     ledger = [dict(r) for r in c.execute("SELECT * FROM ledger ORDER BY id DESC LIMIT 30").fetchall()]
@@ -441,14 +527,54 @@ def phos_overview():
     return jsonify({
         "user_name": "南心",
         "ai_name": "北离",
+        "server_time_cst": now_str_cst(),
         "points": pts,
         "streak": streak,
         "tasks": tasks,
         "penalties": penalties,
+        "schedules": schedules,
         "rewards": rewards,
         "redemptions": redemptions,
         "ledger": ledger,
     })
+
+
+@app.route("/phosphene/api/manage_schedule", methods=["GET", "POST"])
+def phos_manage_schedule():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    action = data.get("action", "create")
+    conn = get_db()
+    c = conn.cursor()
+    if action == "create":
+        c.execute(
+            """INSERT INTO schedules (trigger_time, title, description, kind, difficulty, base_points, deadline_label, active, last_spawned_date)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1, '')""",
+            (
+                data.get("trigger_time", "09:00"),
+                data.get("title", "定时任务"),
+                data.get("description", ""),
+                data.get("kind", "daily"),
+                data.get("difficulty", "easy"),
+                int(data.get("base_points", 2)),
+                data.get("deadline_label", "当日截止"),
+            ),
+        )
+    elif action == "toggle":
+        sid = int(data.get("schedule_id", 0))
+        act = int(data.get("active", 1))
+        c.execute("UPDATE schedules SET active=? WHERE id=?", (act, sid))
+    elif action == "delete":
+        sid = int(data.get("schedule_id", 0))
+        c.execute("DELETE FROM schedules WHERE id=?", (sid,))
+    elif action == "trigger_now":
+        sid = int(data.get("schedule_id", 0))
+        c.execute("UPDATE schedules SET last_spawned_date='' WHERE id=?", (sid,))
+        run_auto_schedules(conn)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
 
 
 @app.route("/phosphene/api/proof_image/<int:task_id>", methods=["GET"])
@@ -489,7 +615,7 @@ def phos_create_task():
     pts = int(data.get("base_points", 5))
     proof_type = data.get("proof_type", "text_and_image")
     deadline = data.get("deadline", "")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_str_cst()
     conn = get_db()
     c = conn.cursor()
     c.execute(
@@ -538,7 +664,7 @@ def phos_submit_task():
         raw = request.files["file"].read()
         if raw:
             img = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_str_cst()
     conn = get_db()
     c = conn.cursor()
     c.execute(
@@ -558,7 +684,7 @@ def phos_review_task():
     tid = int(data.get("task_id", 0))
     decision = data.get("decision", "approve")
     reason = data.get("reason", "")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_str_cst()
     conn = get_db()
     c = conn.cursor()
     row = c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
@@ -570,7 +696,7 @@ def phos_review_task():
     if decision == "approve":
         c.execute("UPDATE tasks SET status='completed', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
         new_pts = change_points(conn, earned, f"完成任务：{row['title']}")
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = now_cst().strftime("%Y-%m-%d")
         last_d = c.execute("SELECT v FROM meta WHERE k='last_checkin'").fetchone()[0]
         if last_d != today:
             st = int(c.execute("SELECT v FROM meta WHERE k='streak'").fetchone()[0]) + 1
@@ -600,7 +726,7 @@ def phos_create_penalty():
     severity = data.get("severity", "light")
     reason = data.get("reason", "未遵守约定")
     deduct = int(data.get("deduct_points", 0))
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_str_cst()
     conn = get_db()
     c = conn.cursor()
     if deduct > 0:
@@ -645,7 +771,7 @@ def phos_review_penalty():
     pid = int(data.get("penalty_id", 0))
     decision = data.get("decision", "approve")
     note = data.get("note", "")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_str_cst()
     conn = get_db()
     c = conn.cursor()
     if decision == "approve":
@@ -687,7 +813,7 @@ def phos_manage_reward():
     elif action == "fulfill":
         rid = int(data.get("redemption_id", 0))
         note = data.get("note", "已兑现")
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = now_str_cst()
         c.execute("UPDATE redemptions SET status='fulfilled', note=?, fulfilled_at=? WHERE id=?", (note, now_str, rid))
     conn.commit()
     conn.close()
@@ -706,7 +832,7 @@ def phos_redeem():
         conn.close()
         return jsonify({"error": "积分不足"}), 400
     change_points(conn, -rw["cost"], f"兑换奖励：{rw['title']}")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_str_cst()
     c.execute(
         "INSERT INTO redemptions (reward_id, reward_title, cost, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
         (rid, rw["title"], rw["cost"], now_str),
@@ -727,8 +853,8 @@ PHOSPHENE_HTML = """<!DOCTYPE html>
   .stats{display:flex;gap:12px;margin-top:12px}
   .stat-box{background:rgba(255,255,255,0.78);padding:10px;border-radius:12px;flex:1;text-align:center}
   .stat-box b{font-size:20px;color:#d6336c;display:block}
-  .tabs{display:flex;gap:6px;margin-bottom:14px}
-  .tab{flex:1;padding:10px 4px;text-align:center;background:#fff;border-radius:12px;cursor:pointer;font-weight:600;font-size:13px;color:#888;box-shadow:0 2px 6px rgba(0,0,0,0.04)}
+  .tabs{display:flex;gap:5px;margin-bottom:14px}
+  .tab{flex:1;padding:10px 2px;text-align:center;background:#fff;border-radius:12px;cursor:pointer;font-weight:600;font-size:12px;color:#888;box-shadow:0 2px 6px rgba(0,0,0,0.04)}
   .tab.active{background:#ff7eb3;color:#fff}
   .tab.pen-tab.active{background:#e03131;color:#fff}
   .card{background:#fff;border-radius:14px;padding:16px;margin-bottom:12px;box-shadow:0 2px 8px rgba(0,0,0,0.05)}
@@ -755,11 +881,13 @@ PHOSPHENE_HTML = """<!DOCTYPE html>
   <div class="tabs">
     <div class="tab active" onclick="switchTab('tasks',this)">今日任务</div>
     <div class="tab pen-tab" onclick="switchTab('penalties',this)">待领惩罚</div>
+    <div class="tab" onclick="switchTab('schedules',this)">定时日程</div>
     <div class="tab" onclick="switchTab('rewards',this)">奖励商城</div>
     <div class="tab" onclick="switchTab('history',this)">记录流水</div>
   </div>
   <div id="view-tasks"></div>
   <div id="view-penalties" style="display:none"></div>
+  <div id="view-schedules" style="display:none"></div>
   <div id="view-rewards" style="display:none"></div>
   <div id="view-history" style="display:none"></div>
 </div>
@@ -768,7 +896,7 @@ let state = {};
 function switchTab(name, el){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   el.classList.add('active');
-  ['tasks','penalties','rewards','history'].forEach(v=>{
+  ['tasks','penalties','schedules','rewards','history'].forEach(v=>{
     document.getElementById('view-'+v).style.display = (v===name)?'block':'none';
   });
 }
@@ -804,6 +932,7 @@ async function load(){
   document.getElementById('pen-cnt').innerText = pendingPens;
   renderTasks();
   renderPenalties();
+  renderSchedules();
   renderRewards();
   renderHistory();
 }
@@ -869,6 +998,27 @@ function renderPenalties(){
       ${formHtml}
     </div>`;
   }).join('');
+}
+function renderSchedules(){
+  const box = document.getElementById('view-schedules');
+  const sch = state.schedules || [];
+  const today = (state.server_time_cst||'').slice(0,10);
+  box.innerHTML = `<div class="card">
+    <h4 style="margin:0 0 8px 0">⏰ 北离设定的每日自动发布表 (北京时间)</h4>
+    <div style="font-size:12px;color:#888;margin-bottom:10px">每到设定时间点，系统会自动把三餐和八杯温水任务放进你的「今日任务」里。</div>
+    ${sch.map(s=>`
+      <div style="padding:10px 0;border-bottom:1px solid #f0f0f0;display:flex;justify-content:space-between;align-items:center">
+        <div>
+          <span class="badge" style="background:#e7f5ff;color:#1971c2">${s.trigger_time}</span>
+          <b style="font-size:14px">${s.title}</b> <small style="color:#d6336c">(+${s.base_points}分)</small>
+          <div style="font-size:12px;color:#888;margin-top:3px">${s.description}</div>
+        </div>
+        <div style="font-size:12px;white-space:nowrap;margin-left:8px;color:${s.last_spawned_date===today?'#2b8a3e':'#e67700'}">
+          ${s.last_spawned_date===today?'今日已发 ✅':'待触发 ⏳'}
+        </div>
+      </div>
+    `).join('')}
+  </div>`;
 }
 async function submitTask(id){
   const btn = document.getElementById('btn-'+id);
