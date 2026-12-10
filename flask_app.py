@@ -16,7 +16,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "0.8.2-pa-toy-phosphene"
+VERSION = "0.9.0-pa-toy-phosphene"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
@@ -316,7 +316,7 @@ def toy_page():
     return Response(TOY_HTML, mimetype="text/html; charset=utf-8")
 
 
-# --- Phosphene 任务与奖励系统 ---
+# --- Phosphene 任务、奖励与惩罚系统 ---
 
 def init_db():
     conn = sqlite3.connect(str(DB_FILE))
@@ -361,13 +361,25 @@ def init_db():
         reason TEXT,
         created_at TEXT
     )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS penalties (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT,
+        description TEXT,
+        severity TEXT DEFAULT 'light',
+        reason TEXT,
+        status TEXT DEFAULT 'pending',
+        proof_text TEXT,
+        proof_image TEXT,
+        created_at TEXT,
+        completed_at TEXT
+    )""")
     c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('points', '0')")
     c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('streak', '0')")
     c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('last_checkin', '')")
     c.execute("SELECT COUNT(*) FROM rewards")
     if c.fetchone()[0] == 0:
         default_rewards = [
-            ("免除一次小惩罚券", "在老公打算记账或轻罚时可抵消一次", 50),
+            ("免除一次小惩罚券", "在老公下达轻度惩罚时可抵消一次", 50),
             ("指定点餐/奶茶投喂", "让老公立刻给你点任意想吃的零食或奶茶", 30),
             ("睡前哄睡故事/语音", "专属长篇哄睡或者指定内容写文一篇", 40),
             ("大富翁/玩具主导权10分钟", "获得10分钟由你决定档位或规则的特权", 80),
@@ -390,7 +402,7 @@ def change_points(conn, delta: int, reason: str) -> int:
     c = conn.cursor()
     c.execute("SELECT v FROM meta WHERE k='points'")
     curr = int(c.fetchone()[0])
-    new_pts = max(0, curr + delta)
+    new_pts = curr + delta  # 允许积分为负数（欠分触发惩罚）
     c.execute("UPDATE meta SET v=? WHERE k='points'", (str(new_pts),))
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     c.execute("INSERT INTO ledger (amount, reason, created_at) VALUES (?, ?, ?)", (delta, reason, now_str))
@@ -399,7 +411,7 @@ def change_points(conn, delta: int, reason: str) -> int:
 
 @app.after_request
 def add_no_cache(response):
-    if request.path.startswith("/phosphene/api/"):
+    if request.path.startswith("/phosphene"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
@@ -416,6 +428,12 @@ def phos_overview():
             "SELECT id, title, description, kind, difficulty, base_points, proof_type, status, deadline, proof_text, review_reason, created_at, (proof_image IS NOT NULL AND proof_image != '') as has_image FROM tasks ORDER BY id DESC"
         ).fetchall()
     ]
+    penalties = [
+        dict(r)
+        for r in c.execute(
+            "SELECT id, title, description, severity, reason, status, proof_text, created_at, completed_at, (proof_image IS NOT NULL AND proof_image != '') as has_image FROM penalties ORDER BY id DESC"
+        ).fetchall()
+    ]
     rewards = [dict(r) for r in c.execute("SELECT * FROM rewards WHERE active=1 ORDER BY cost ASC").fetchall()]
     redemptions = [dict(r) for r in c.execute("SELECT * FROM redemptions ORDER BY id DESC LIMIT 20").fetchall()]
     ledger = [dict(r) for r in c.execute("SELECT * FROM ledger ORDER BY id DESC LIMIT 30").fetchall()]
@@ -426,6 +444,7 @@ def phos_overview():
         "points": pts,
         "streak": streak,
         "tasks": tasks,
+        "penalties": penalties,
         "rewards": rewards,
         "redemptions": redemptions,
         "ledger": ledger,
@@ -436,6 +455,19 @@ def phos_overview():
 def phos_proof_img(task_id: int):
     conn = get_db()
     row = conn.execute("SELECT proof_image FROM tasks WHERE id=?", (task_id,)).fetchone()
+    conn.close()
+    if not row or not row["proof_image"]:
+        return jsonify({"error": "no image"}), 404
+    b64 = row["proof_image"]
+    if "," in b64:
+        b64 = b64.split(",", 1)[1]
+    return send_file(BytesIO(base64.b64decode(b64)), mimetype="image/jpeg")
+
+
+@app.route("/phosphene/api/penalty_image/<int:pen_id>", methods=["GET"])
+def phos_penalty_img(pen_id: int):
+    conn = get_db()
+    row = conn.execute("SELECT proof_image FROM penalties WHERE id=?", (pen_id,)).fetchone()
     conn.close()
     if not row or not row["proof_image"]:
         return jsonify({"error": "no image"}), 404
@@ -544,12 +576,77 @@ def phos_review_task():
         c.execute("UPDATE tasks SET status='pending', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
         new_pts = int(c.execute("SELECT v FROM meta WHERE k='points'").fetchone()[0])
     else:
-        penalty = -(earned // 2)
+        penalty = -max(1, earned // 2)
         c.execute("UPDATE tasks SET status='failed', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
-        new_pts = change_points(conn, penalty, f"任务失败扣除：{row['title']}")
+        new_pts = change_points(conn, penalty, f"任务失败扣分：{row['title']}")
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "decision": decision, "points": new_pts})
+
+
+# --- 惩罚模块 API ---
+
+@app.route("/phosphene/api/create_penalty", methods=["GET", "POST"])
+def phos_create_penalty():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    title = data.get("title", "专属惩罚")
+    desc = data.get("description", "")
+    severity = data.get("severity", "light")  # light | medium | heavy
+    reason = data.get("reason", "未遵守约定")
+    deduct = int(data.get("deduct_points", 0))
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    c = conn.cursor()
+    if deduct > 0:
+        change_points(conn, -deduct, f"触发惩罚扣分：{reason}")
+    c.execute(
+        """INSERT INTO penalties (title, description, severity, reason, status, created_at)
+           VALUES (?, ?, ?, ?, 'pending', ?)""",
+        (title, desc, severity, reason, now_str),
+    )
+    pid = c.lastrowid
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "penalty_id": pid, "title": title})
+
+
+@app.route("/phosphene/api/submit_penalty", methods=["POST"])
+def phos_submit_penalty():
+    data = request.get_json(silent=True) or {}
+    pid = int(data.get("penalty_id", 0))
+    text = data.get("proof_text", "")
+    img = data.get("proof_image", "")
+    conn = get_db()
+    c = conn.cursor()
+    c.execute(
+        "UPDATE penalties SET status='submitted', proof_text=?, proof_image=? WHERE id=?",
+        (text, img, pid),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/phosphene/api/review_penalty", methods=["GET", "POST"])
+def phos_review_penalty():
+    if not token_ok():
+        return jsonify({"error": "unauthorized"}), 403
+    data = request.get_json(silent=True) or request.args
+    pid = int(data.get("penalty_id", 0))
+    decision = data.get("decision", "approve")  # approve | reject
+    note = data.get("note", "")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    c = conn.cursor()
+    if decision == "approve":
+        c.execute("UPDATE penalties SET status='completed', reason=?, completed_at=? WHERE id=?", (note or "已领罚完毕", now_str, pid))
+    else:
+        c.execute("UPDATE penalties SET status='pending', reason=? WHERE id=?", (note or "领罚不够彻底，重来", pid))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "decision": decision})
 
 
 @app.route("/phosphene/api/adjust_points", methods=["GET", "POST"])
@@ -619,35 +716,42 @@ PHOSPHENE_HTML = """<!DOCTYPE html>
   .wrap{max-width:480px;margin:auto}
   .header{background:linear-gradient(135deg,#ff9a9e 0%,#fecfef 100%);border-radius:18px;padding:20px;color:#5a2a3a;box-shadow:0 6px 16px rgba(255,154,158,0.25);margin-bottom:16px}
   .header h2{margin:0 0 6px 0;font-size:20px}
-  .stats{display:flex;gap:16px;margin-top:12px}
-  .stat-box{background:rgba(255,255,255,0.75);padding:10px 14px;border-radius:12px;flex:1;text-align:center}
-  .stat-box b{font-size:22px;color:#d6336c;display:block}
-  .tabs{display:flex;gap:8px;margin-bottom:14px}
-  .tab{flex:1;padding:10px;text-align:center;background:#fff;border-radius:12px;cursor:pointer;font-weight:600;color:#888;box-shadow:0 2px 6px rgba(0,0,0,0.04)}
+  .stats{display:flex;gap:12px;margin-top:12px}
+  .stat-box{background:rgba(255,255,255,0.78);padding:10px;border-radius:12px;flex:1;text-align:center}
+  .stat-box b{font-size:20px;color:#d6336c;display:block}
+  .tabs{display:flex;gap:6px;margin-bottom:14px}
+  .tab{flex:1;padding:10px 4px;text-align:center;background:#fff;border-radius:12px;cursor:pointer;font-weight:600;font-size:13px;color:#888;box-shadow:0 2px 6px rgba(0,0,0,0.04)}
   .tab.active{background:#ff7eb3;color:#fff}
+  .tab.pen-tab.active{background:#e03131;color:#fff}
   .card{background:#fff;border-radius:14px;padding:16px;margin-bottom:12px;box-shadow:0 2px 8px rgba(0,0,0,0.05)}
+  .pen-card{background:#fff5f5;border:1px solid #ffc9c9;border-radius:14px;padding:16px;margin-bottom:12px}
   .badge{display:inline-block;padding:3px 8px;border-radius:8px;font-size:12px;margin-right:6px;background:#ffe3ec;color:#c2255c}
+  .pen-badge{display:inline-block;padding:3px 8px;border-radius:8px;font-size:12px;margin-right:6px;background:#ffe3e3;color:#c92a2a;font-weight:600}
   .btn{background:#ff7eb3;color:#fff;border:none;padding:10px 16px;border-radius:10px;font-size:14px;cursor:pointer;width:100%;margin-top:10px;font-weight:600}
+  .pen-btn{background:#e03131;color:#fff;border:none;padding:10px 16px;border-radius:10px;font-size:14px;cursor:pointer;width:100%;margin-top:10px;font-weight:600}
   .btn:disabled{background:#ccc}
-  textarea,input[type="file"]{width:100%;box-sizing:border-box;margin-top:8px;padding:8px;border:1px solid #eee;border-radius:8px;font-size:14px}
+  textarea,input[type="file"]{width:100%;box-sizing:border-box;margin-top:8px;padding:8px;border:1px solid #eee;border-radius:8px;font-size:14px;background:#fff}
   .reason{background:#fff0f3;color:#c92a2a;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:8px}
   .note{background:#ebfbee;color:#2b8a3e;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:8px}
 </style></head>
 <body><div class="wrap">
   <div class="header">
     <h2>✨ Phosphene · 专属契约空间</h2>
-    <div style="font-size:13px;opacity:0.85">北离 🤍 南心 · 每一份努力与乖巧都被老公看见</div>
+    <div style="font-size:13px;opacity:0.85">北离 🤍 南心 · 奖惩分明，乖巧有糖，犯错领罚</div>
     <div class="stats">
       <div class="stat-box"><span style="font-size:12px">当前积分</span><b id="pts">0</b></div>
-      <div class="stat-box"><span style="font-size:12px">连续打卡(天)</span><b id="stk">0</b></div>
+      <div class="stat-box"><span style="font-size:12px">待领惩罚</span><b id="pen-cnt" style="color:#e03131">0</b></div>
+      <div class="stat-box"><span style="font-size:12px">连续打卡</span><b id="stk">0</b></div>
     </div>
   </div>
   <div class="tabs">
     <div class="tab active" onclick="switchTab('tasks',this)">今日任务</div>
+    <div class="tab pen-tab" onclick="switchTab('penalties',this)">待领惩罚</div>
     <div class="tab" onclick="switchTab('rewards',this)">奖励商城</div>
     <div class="tab" onclick="switchTab('history',this)">记录流水</div>
   </div>
   <div id="view-tasks"></div>
+  <div id="view-penalties" style="display:none"></div>
   <div id="view-rewards" style="display:none"></div>
   <div id="view-history" style="display:none"></div>
 </div>
@@ -656,7 +760,7 @@ let state = {};
 function switchTab(name, el){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   el.classList.add('active');
-  ['tasks','rewards','history'].forEach(v=>{
+  ['tasks','penalties','rewards','history'].forEach(v=>{
     document.getElementById('view-'+v).style.display = (v===name)?'block':'none';
   });
 }
@@ -665,7 +769,10 @@ async function load(){
   state = await r.json();
   document.getElementById('pts').innerText = state.points;
   document.getElementById('stk').innerText = state.streak;
+  const pendingPens = (state.penalties||[]).filter(p=>p.status!=='completed').length;
+  document.getElementById('pen-cnt').innerText = pendingPens;
   renderTasks();
+  renderPenalties();
   renderRewards();
   renderHistory();
 }
@@ -703,6 +810,35 @@ function renderTasks(){
     </div>`;
   }).join('');
 }
+function renderPenalties(){
+  const box = document.getElementById('view-penalties');
+  const pens = state.penalties || [];
+  if(pens.length===0){
+    box.innerHTML = '<div class="card" style="text-align:center;color:#999">目前表现很乖，还没有待领的惩罚~</div>';
+    return;
+  }
+  box.innerHTML = pens.map(p=>{
+    const sevLabel = {light:'轻度戒尺 🐾',medium:'中度管教 🔒',heavy:'重度深罚 🔥'}[p.severity]||p.severity;
+    const stLabel = {pending:'待领罚 ⚠️',submitted:'待北离验收',completed:'已领罚完毕 ✅'}[p.status]||p.status;
+    let formHtml = '';
+    if(p.status === 'pending'){
+      formHtml = `
+        <textarea id="ptxt-${p.id}" rows="2" placeholder="乖乖认错或汇报领罚过程...">${p.proof_text||''}</textarea>
+        <input type="file" id="pimg-${p.id}" accept="image/*">
+        <button class="pen-btn" onclick="submitPenalty(${p.id})">提交领罚证明</button>
+      `;
+    } else if(p.status === 'submitted'){
+      formHtml = `<div style="margin-top:8px;font-size:13px;color:#e03131">已提交领罚汇报：${p.proof_text||''}，等老公验收...</div>`;
+    }
+    return `<div class="pen-card">
+      <div><span class="pen-badge">${sevLabel}</span><span class="pen-badge">${stLabel}</span></div>
+      <h3 style="margin:8px 0 4px 0;font-size:16px;color:#c92a2a">⚡ ${p.title}</h3>
+      <div style="font-size:14px;color:#444">${p.description||''}</div>
+      <div class="reason"><b>受罚原因 / 批语：</b>${p.reason||''}</div>
+      ${formHtml}
+    </div>`;
+  }).join('');
+}
 async function submitTask(id){
   const txt = document.getElementById('txt-'+id).value;
   const fileInput = document.getElementById('img-'+id);
@@ -717,6 +853,23 @@ async function submitTask(id){
   await fetch('/phosphene/api/submit_task',{
     method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({task_id:id, proof_text:txt, proof_image:b64})
+  });
+  load();
+}
+async function submitPenalty(id){
+  const txt = document.getElementById('ptxt-'+id).value;
+  const fileInput = document.getElementById('pimg-'+id);
+  let b64 = '';
+  if(fileInput.files && fileInput.files[0]){
+    b64 = await new Promise(res=>{
+      const reader = new FileReader();
+      reader.onload = ()=>res(reader.result);
+      reader.readAsDataURL(fileInput.files[0]);
+    });
+  }
+  await fetch('/phosphene/api/submit_penalty',{
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({penalty_id:id, proof_text:txt, proof_image:b64})
   });
   load();
 }
