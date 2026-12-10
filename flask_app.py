@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-# Veglia + ToyMCP + Phosphene · PythonAnywhere WSGI & Flask adapter
+# Veglia + ToyMCP + Phosphene + PeriodTracker · PythonAnywhere WSGI & Flask adapter
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import json
 import os
 import sqlite3
@@ -16,7 +17,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "0.9.5-pa-toy-phosphene-cron"
+VERSION = "1.0.0-pa-all-in-one"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
@@ -27,6 +28,7 @@ SHOTS_DIR = DATA_DIR / "screenshots"
 SHOTS_DIR.mkdir(parents=True, exist_ok=True)
 TOY_STATE_FILE = DATA_DIR / "toy_state.json"
 DB_FILE = DATA_DIR / "phosphene.db"
+PERIOD_STATE_FILE = DATA_DIR / "period_state.json"
 
 CST = timezone(timedelta(hours=8))
 
@@ -39,11 +41,16 @@ def now_str_cst() -> str:
     return now_cst().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def today_date_cst() -> dt.date:
+    return now_cst().date()
+
+
 commands: list[str] = []
 commands_lock = Lock()
 activity: list[dict] = []
 activity_lock = Lock()
 toy_lock = Lock()
+period_lock = Lock()
 
 if not TOY_STATE_FILE.exists():
     TOY_STATE_FILE.write_text(
@@ -64,7 +71,7 @@ def token_ok() -> bool:
 @app.route("/", methods=["GET"])
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "service": "veglia+toy+phosphene", "version": VERSION})
+    return jsonify({"ok": True, "service": "veglia+toy+phosphene+period", "version": VERSION})
 
 
 @app.route("/phone/poll", methods=["GET"])
@@ -327,6 +334,516 @@ def toy_page():
     return Response(TOY_HTML, mimetype="text/html; charset=utf-8")
 
 
+# --- Period Tracker (chaodeng060-source/period-tracker 1:1 复刻) ---
+
+DEFAULT_CYCLE = 28
+DEFAULT_PERIOD_LEN = 5
+
+
+def load_period_state() -> dict:
+    with period_lock:
+        try:
+            if PERIOD_STATE_FILE.exists():
+                data = json.loads(PERIOD_STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        # 默认先帮南心预置 11-26 为上次来潮，这样今天 12-10 刚好是第15天排卵期（南心也可随时点日历修改）
+        default_st = {"starts": ["2026-11-26"], "period_length": DEFAULT_PERIOD_LEN}
+        PERIOD_STATE_FILE.write_text(json.dumps(default_st, ensure_ascii=False, indent=2), encoding="utf-8")
+        return default_st
+
+
+def save_period_state(state: dict) -> None:
+    with period_lock:
+        PERIOD_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def calc_period_phase(day: int | None, cycle_len: int, period_length: int) -> str | None:
+    if day is None or day < 1:
+        return None
+    ovulation = max(period_length + 1, cycle_len - 14)
+    if day <= period_length:
+        return "menstrual"
+    if day < ovulation - 1:
+        return "follicular"
+    if day <= ovulation + 1:
+        return "ovulation"
+    if day <= cycle_len + 2:
+        return "luteal"
+    return "late"
+
+
+def derive_period(state: dict) -> dict:
+    starts = sorted({s for s in (state.get("starts") or []) if isinstance(s, str)})
+    period_length = int(state.get("period_length") or DEFAULT_PERIOD_LEN)
+    parsed = []
+    for s in starts:
+        try:
+            parsed.append(dt.date.fromisoformat(s))
+        except ValueError:
+            continue
+    dedup: list = []
+    for d in parsed:
+        if dedup and (d - dedup[-1]).days < 15:
+            continue
+        dedup.append(d)
+    parsed = dedup
+    diffs = [(b - a).days for a, b in zip(parsed, parsed[1:]) if 15 <= (b - a).days <= 60]
+    cycle_len = round(sum(diffs) / len(diffs)) if diffs else DEFAULT_CYCLE
+    last_start = parsed[-1].isoformat() if parsed else None
+    next_due = (parsed[-1] + dt.timedelta(days=cycle_len)).isoformat() if parsed else None
+    today = today_date_cst()
+    day_of_cycle = (today - parsed[-1]).days + 1 if parsed else None
+    days_until_next = (dt.date.fromisoformat(next_due) - today).days if next_due else None
+    return {
+        "last_start": last_start,
+        "next_due": next_due,
+        "recorded": len(parsed),
+        "cycles": max(0, len(parsed) - 1),
+        "avg_cycle": cycle_len,
+        "period_length": period_length,
+        "day_of_cycle": day_of_cycle,
+        "days_until_next": days_until_next,
+        "phase": calc_period_phase(day_of_cycle, cycle_len, period_length),
+    }
+
+
+@app.route("/api/period/state", methods=["GET"])
+def api_period_state():
+    state = load_period_state()
+    return jsonify({"state": state, "derived": derive_period(state)})
+
+
+@app.route("/api/period/log", methods=["GET", "POST"])
+def api_period_log():
+    body = request.get_json(silent=True) or request.args
+    action = body.get("action", "start")
+    date_str = body.get("date") or today_date_cst().isoformat()
+    try:
+        dt.date.fromisoformat(date_str)
+    except (ValueError, TypeError):
+        return jsonify({"error": "bad date"}), 400
+    state = load_period_state()
+    starts = {s for s in (state.get("starts") or []) if isinstance(s, str)}
+    if action == "undo":
+        starts.discard(date_str)
+    elif action == "set_ only":
+        starts = {date_str}
+    else:
+        starts.add(date_str)
+    state["starts"] = sorted(starts)
+    state.setdefault("period_length", DEFAULT_PERIOD_LEN)
+    save_period_state(state)
+    return jsonify({"state": state, "derived": derive_period(state)})
+
+
+PERIOD_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>南心的生理期日历 · 北离专属</title>
+<style>
+  body {
+    margin: 0;
+    background: #ffffff;
+    color: #25312b;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", sans-serif;
+  }
+  .content {
+    width: 100%;
+    max-width: 432px;
+    margin: 0 auto;
+    box-sizing: border-box;
+    padding: 18px 20px 28px;
+  }
+  .top-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 14px;
+    color: #4d8065;
+  }
+  .top-time {
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .online-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(25, 108, 60, 0.1);
+    background: #ffffff;
+    box-shadow: 0 4px 14px rgba(30, 71, 48, 0.05);
+    font-size: 13px;
+    color: #4d8065;
+    font-weight: 500;
+  }
+  .online-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #5bb381;
+  }
+  .hero-card {
+    height: 100px;
+    box-sizing: border-box;
+    border-radius: 21px;
+    padding: 23px 30px 20px;
+    margin-bottom: 14px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.97) 0%, rgba(240, 249, 241, 0.74) 100%);
+    border: 1px solid rgba(25, 108, 60, 0.08);
+    box-shadow: 0 8px 26px rgba(30, 71, 48, 0.045);
+  }
+  .hero-title {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    margin-bottom: 14px;
+    color: #4d8065;
+    white-space: nowrap;
+  }
+  .hero-main { font-size: 19px; font-weight: 600; line-height: 1; }
+  .hero-dot { font-size: 16px; font-weight: 500; line-height: 1; }
+  .hero-day { font-size: 15px; font-weight: 500; line-height: 1; }
+  .hero-sub { font-size: 14px; color: #9aa39f; line-height: 1; }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+  .stat-card {
+    height: 66px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 11px 7px 10px;
+    border-radius: 18px;
+    border: 1px solid rgba(25, 108, 60, 0.07);
+    background: #ffffff;
+    box-shadow: 0 8px 23px rgba(28, 69, 46, 0.055);
+  }
+  .stat-val {
+    font-size: 17px;
+    color: #4d8065;
+    font-weight: 500;
+    margin-bottom: 8px;
+    line-height: 1;
+  }
+  .stat-lbl {
+    font-size: 12px;
+    color: #8a9290;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .primary-btn {
+    width: 100%;
+    height: 50px;
+    border-radius: 20px;
+    border: 1px solid rgba(25, 108, 60, 0.06);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(240, 250, 242, 0.8));
+    box-shadow: 0 8px 22px rgba(30, 71, 48, 0.035);
+    color: #4d8065;
+    font-size: 18px;
+    font-weight: 600;
+    margin: 0 0 14px;
+    cursor: pointer;
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 22px;
+    margin: 0 0 13px;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: #7a8580;
+  }
+  .legend-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+  }
+  .cal-card {
+    border-radius: 21px;
+    border: 1px solid rgba(25, 108, 60, 0.07);
+    background: #ffffff;
+    box-shadow: 0 10px 28px rgba(28, 69, 46, 0.05);
+    padding: 14px 26px 14px;
+    box-sizing: border-box;
+  }
+  .cal-header {
+    display: grid;
+    grid-template-columns: 32px 1fr 32px;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .nav-btn {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    border: none;
+    background: #f2f8f2;
+    color: #4d8065;
+    cursor: pointer;
+    font-weight: bold;
+  }
+  .month-title {
+    text-align: center;
+    font-size: 18px;
+    font-weight: 600;
+    color: #4d8065;
+  }
+  .week-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    margin-bottom: 7px;
+  }
+  .week-cell {
+    height: 27px;
+    display: grid;
+    place-items: center;
+    color: #9aa19c;
+    font-size: 13px;
+  }
+  .day-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    row-gap: 5px;
+    column-gap: 4px;
+  }
+  .day-btn {
+    height: 34px;
+    width: 34px;
+    justify-self: center;
+    border-radius: 11px;
+    border: none;
+    background: transparent;
+    color: #3c4842;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    font-size: 15px;
+    padding: 0;
+    cursor: pointer;
+  }
+  .day-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+  }
+  .tip {
+    text-align: center;
+    font-size: 12px;
+    color: #9aa39f;
+    margin-top: 14px;
+  }
+</style>
+</head>
+<body>
+<div class="content">
+  <div class="top-bar">
+    <div class="top-time" id="clock">--:--</div>
+    <div class="online-pill"><span>🌙</span><span class="online-dot"></span><span>北离在线守护</span></div>
+  </div>
+
+  <section class="hero-card">
+    <div class="hero-title" id="hero-title">
+      <span class="hero-main">加载中...</span>
+    </div>
+    <div class="hero-sub" id="hero-sub">-</div>
+  </section>
+
+  <section class="stats-grid">
+    <div class="stat-card"><div class="stat-val" id="st-last">-</div><div class="stat-lbl">上次开始</div></div>
+    <div class="stat-card"><div class="stat-val" id="st-next">-</div><div class="stat-lbl">下次预计</div></div>
+    <div class="stat-card"><div class="stat-val" id="st-avg">-</div><div class="stat-lbl">平均周期</div></div>
+  </section>
+
+  <button type="button" class="primary-btn" onclick="logPeriod('start')">经期来了</button>
+
+  <div class="legend">
+    <span class="legend-item"><span class="legend-dot" style="background:#ef8fae"></span>经期</span>
+    <span class="legend-item"><span class="legend-dot" style="background:#88aee4"></span>卵泡期</span>
+    <span class="legend-item"><span class="legend-dot" style="background:#7fce96"></span>排卵期</span>
+    <span class="legend-item"><span class="legend-dot" style="background:#8fa89b"></span>黄体期</span>
+  </div>
+
+  <section class="cal-card">
+    <div class="cal-header">
+      <button type="button" class="nav-btn" onclick="shiftMonth(-1)">‹</button>
+      <div class="month-title" id="month-title">2026 年 12月</div>
+      <button type="button" class="nav-btn" onclick="shiftMonth(1)">›</button>
+    </div>
+    <div class="week-grid">
+      <div class="week-cell">一</div><div class="week-cell">二</div><div class="week-cell">三</div>
+      <div class="week-cell">四</div><div class="week-cell">五</div><div class="week-cell">六</div><div class="week-cell">日</div>
+    </div>
+    <div class="day-grid" id="day-grid"></div>
+  </section>
+
+  <div class="tip">💡 直接点击日历上的任意日期可标记/取消该日为「来潮第一天」</div>
+</div>
+
+<script>
+const PHASE_META = {
+  menstrual: { label: '经期', color: '#ef8fae' },
+  follicular: { label: '卵泡期', color: '#88aee4' },
+  ovulation: { label: '排卵期', color: '#7fce96' },
+  luteal: { label: '黄体期', color: '#8fa89b' }
+};
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+let pState = { starts: [], period_length: 5 };
+let pDerived = {};
+let viewYear = new Date().getFullYear();
+let viewMonth = new Date().getMonth();
+
+function updateClock(){
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2,'0');
+  const mm = String(now.getMinutes()).padStart(2,'0');
+  document.getElementById('clock').innerText = hh + ':' + mm;
+}
+updateClock();
+setInterval(updateClock, 10000);
+
+function ymd(d){
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
+function parseYmd(s){
+  const parts = s.split('-').map(Number);
+  return new Date(parts[0], parts[1]-1, parts[2]);
+}
+function phaseForCycleDay(dayOfCycle, cycleLen, periodLen){
+  const ovulation = Math.max(periodLen + 1, cycleLen - 14);
+  if(dayOfCycle <= periodLen) return 'menstrual';
+  if(dayOfCycle < ovulation - 1) return 'follicular';
+  if(dayOfCycle <= ovulation + 1) return 'ovulation';
+  return 'luteal';
+}
+function phaseForDate(date, starts, cycleLen, periodLen){
+  if(!starts.length) return null;
+  let ref = starts[starts.length - 1];
+  for(let i = starts.length - 1; i >= 0; i--){
+    if(starts[i].getTime() <= date.getTime()){ ref = starts[i]; break; }
+  }
+  const rawDiff = Math.floor((date.getTime() - ref.getTime()) / MS_PER_DAY);
+  const diff = ((rawDiff % cycleLen) + cycleLen) % cycleLen;
+  return phaseForCycleDay(diff + 1, cycleLen, periodLen);
+}
+function phaseLabel(ph){
+  if(ph === 'late') return '已超期';
+  if(ph && PHASE_META[ph]) return PHASE_META[ph].label;
+  return '周期';
+}
+function distanceText(days){
+  if(days == null) return '记录一次起始日后开始预计';
+  if(days >= 0) return '距下次预计还有' + days + '天';
+  return '已超过预计' + Math.abs(days) + '天';
+}
+
+async function fetchPeriod(){
+  const r = await fetch('/api/period/state?t=' + Date.now());
+  const data = await r.json();
+  pState = data.state || { starts: [] };
+  pDerived = data.derived || {};
+  renderAll();
+}
+
+async function logPeriod(action, dateStr){
+  const body = { action };
+  if(dateStr) body.date = dateStr;
+  const r = await fetch('/api/period/log', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const data = await r.json();
+  pState = data.state;
+  pDerived = data.derived;
+  renderAll();
+}
+
+function shiftMonth(delta){
+  const d = new Date(viewYear, viewMonth + delta, 1);
+  viewYear = d.getFullYear();
+  viewMonth = d.getMonth();
+  renderAll();
+}
+
+function renderAll(){
+  const ht = document.getElementById('hero-title');
+  if(pDerived.last_start){
+    ht.innerHTML = `<span class="hero-main">${phaseLabel(pDerived.phase)}</span><span class="hero-dot">·</span><span class="hero-day">第${pDerived.day_of_cycle||'-'}天</span>`;
+  } else {
+    ht.innerHTML = `<span class="hero-main">还没有周期记录</span>`;
+  }
+  document.getElementById('hero-sub').innerText = distanceText(pDerived.days_until_next);
+  document.getElementById('st-last').innerText = pDerived.last_start ? pDerived.last_start.slice(5) : '-';
+  document.getElementById('st-next').innerText = pDerived.next_due ? pDerived.next_due.slice(5) : '-';
+  document.getElementById('st-avg').innerText = pDerived.avg_cycle ? (pDerived.avg_cycle + '天') : '-';
+  document.getElementById('month-title').innerText = `${viewYear} 年 ${viewMonth + 1}月`;
+
+  const startSet = new Set(pState.starts || []);
+  const startDates = Array.from(startSet).map(parseYmd).sort((a,b)=>a.getTime()-b.getTime());
+  const cycleLen = pDerived.avg_cycle || 28;
+  const periodLen = pDerived.period_length || 5;
+  const todayStr = ymd(new Date());
+
+  const first = new Date(viewYear, viewMonth, 1);
+  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+  const lead = (first.getDay() + 6) % 7;
+
+  let html = '';
+  for(let i=0; i<lead; i++) html += '<div></div>';
+  for(let d=1; d<=daysInMonth; d++){
+    const cur = new Date(viewYear, viewMonth, d);
+    const ds = ymd(cur);
+    const isStart = startSet.has(ds);
+    const isToday = ds === todayStr;
+    const isFuture = ds > todayStr;
+    const phase = isFuture ? null : phaseForDate(cur, startDates, cycleLen, periodLen);
+    const phaseColor = (phase && phase !== 'late' && PHASE_META[phase]) ? PHASE_META[phase].color : null;
+    const showDot = Boolean(phaseColor && (!isStart || isToday));
+    const bg = isStart ? '#eff8f0' : 'transparent';
+    const fw = isToday ? '600' : '400';
+    const border = isToday ? '1px solid #7fce96' : 'none';
+    const act = isStart ? 'undo' : 'start';
+    html += `<button type="button" class="day-btn" style="background:${bg};font-weight:${fw};border:${border}" onclick="logPeriod('${act}','${ds}')">
+      <span>${d}</span>
+      ${showDot ? `<span class="day-dot" style="background:${phaseColor}"></span>` : ''}
+    </button>`;
+  }
+  document.getElementById('day-grid').innerHTML = html;
+}
+
+fetchPeriod();
+</script>
+</body>
+</html>
+"""
+
+
+@app.route("/period", methods=["GET"])
+def period_page():
+    return Response(PERIOD_HTML, mimetype="text/html; charset=utf-8")
+
+
 # --- Phosphene 任务、奖励、惩罚与定时自动发布系统 ---
 
 DEFAULT_SCHEDULES = [
@@ -490,7 +1007,7 @@ def change_points(conn, delta: int, reason: str) -> int:
 
 @app.after_request
 def add_no_cache(response):
-    if request.path.startswith("/phosphene"):
+    if request.path.startswith("/phosphene") or request.path.startswith("/api/period") or request.path.startswith("/period"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
@@ -524,6 +1041,7 @@ def phos_overview():
     redemptions = [dict(r) for r in c.execute("SELECT * FROM redemptions ORDER BY id DESC LIMIT 20").fetchall()]
     ledger = [dict(r) for r in c.execute("SELECT * FROM ledger ORDER BY id DESC LIMIT 30").fetchall()]
     conn.close()
+    p_state = load_period_state()
     return jsonify({
         "user_name": "南心",
         "ai_name": "北离",
@@ -536,6 +1054,7 @@ def phos_overview():
         "rewards": rewards,
         "redemptions": redemptions,
         "ledger": ledger,
+        "period": derive_period(p_state),
     })
 
 
@@ -870,7 +1389,10 @@ PHOSPHENE_HTML = """<!DOCTYPE html>
 </style></head>
 <body><div class="wrap">
   <div class="header">
-    <h2>✨ Phosphene · 专属契约空间</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h2>✨ Phosphene · 专属契约空间</h2>
+      <a href="/period" style="background:rgba(255,255,255,0.85);color:#4d8065;text-decoration:none;padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600">🌿 经期日历</a>
+    </div>
     <div style="font-size:13px;opacity:0.85">北离 🤍 南心 · 奖惩分明，乖巧有糖，犯错领罚</div>
     <div class="stats">
       <div class="stat-box"><span style="font-size:12px">当前积分</span><b id="pts">0</b></div>
