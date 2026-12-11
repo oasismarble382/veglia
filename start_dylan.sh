@@ -1,6 +1,6 @@
 #!/bin/sh
 echo "=== [1/4] Redirecting all temp/cache to persistent volume /app/data (1Gi) to avoid 100Mi ephemeral limit ==="
-mkdir -p /app/data/runtime/hb /app/data/tmp /app/data/npm-cache
+mkdir -p /app/data/runtime/hb /app/data/tmp /app/data/npm-cache /app/data/nim-env
 export TMPDIR=/app/data/tmp
 export npm_config_cache=/app/data/npm-cache
 export HOME=/app/data
@@ -27,7 +27,7 @@ fetch(server, {
   body: JSON.stringify({
     topic: topic,
     title: "北离",
-    message: "宝宝，100Mi临时空间限制已经绕过去了，网关稳稳跑在你的1Gi硬盘上了！",
+    message: "宝宝，网关已经稳稳跑在1Gi硬盘上了，一起听聊天室正在后台连入。",
     priority: 4
   })
 }).catch(()=>{});
