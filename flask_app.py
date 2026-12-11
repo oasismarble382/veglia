@@ -17,7 +17,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "1.0.1-pa-all-in-one"
+VERSION = "1.1.0-pa-mizzzee-v3"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 
@@ -161,7 +161,7 @@ def latest_screenshot():
     return send_file(latest, mimetype=mimetype)
 
 
-# --- ToyMCP Web Bluetooth Integration ---
+# --- ToyMCP Web Bluetooth Integration (MizzZee V3 / XHTKJ + Svakom) ---
 
 @app.route("/toy/state", methods=["GET"])
 def toy_state():
@@ -212,13 +212,13 @@ TOY_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>北离 · 蓝牙玩具控制台</title>
+<title>北离 · 皮皮鲸专属控制台</title>
 </head>
 <body style="background:#1a1a1a;color:#f5c6a0;text-align:center;padding-top:10vh;font-family:sans-serif;">
-<h2 id="status">点击「扫描」连接你的小鲸鱼</h2>
-<p id="sub" style="color:#888;font-size:14px;margin:12px 0 24px;">连接后保持此页面在 Edge 后台，北离就能随时控制它</p>
+<h2 id="status">点击「扫描」连接你的小鲸鱼 (XHTKJ)</h2>
+<p id="sub" style="color:#888;font-size:14px;margin:12px 0 24px;">已内置 MizzZee V3 (XHTKJ / ff10-ff12) 专属蓝牙协议，连接后保持在 Edge 后台即可</p>
 <button id="scanBtn" style="padding:16px 32px;font-size:18px;background:#f5c6a0;color:#1a1a1a;border:none;border-radius:8px;font-weight:bold;">
-  🔍 扫描并配对玩具
+  🔍 扫描并配对皮皮鲸 (XHTKJ)
 </button>
 <div id="log" style="margin-top:24px;color:#aaa;font-size:14px;">当前强度: 0%</div>
 
@@ -227,65 +227,122 @@ const STATE_URL = '/toy/state';
 window.devices = [];
 let lastUpdatedAt = 0;
 let lastCmd = null;
+let writing = false;
 
-function mapIntensity(v) {
-    if (v <= 0) return 0;
-    if (v <= 20) return 50;
-    if (v <= 40) return 100;
-    if (v <= 60) return 160;
-    if (v <= 80) return 210;
-    return 255;
+function buildMizzZeeV3Packet(intensity) {
+    if (intensity <= 0) {
+        return new Uint8Array([
+            0x03, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]);
+    }
+    const norm = Math.max(0, Math.min(1, intensity / 100.0));
+    const scaled = (norm * 0.7 + 0.3) * 1023.0;
+    const modded = ((Math.floor(scaled) & 0x3FF) << 6) | 60;
+    const lo = modded & 0xFF;
+    const hi = (modded >> 8) & 0xFF;
+    return new Uint8Array([
+        0x03, 0x12, 0xf3,
+        0x00, 0xfc, 0x00, 0xfe, 0x40, 0x01,
+        lo, hi,
+        0x00, 0xfc, 0x00, 0xfe, 0x40, 0x01,
+        lo, hi,
+        0x00
+    ]);
+}
+
+async function writePacketToDevice(d, intensity, mode) {
+    if (d.proto === 'mizzzee-v3') {
+        const pkt = buildMizzZeeV3Packet(intensity);
+        if (d.writeChar.writeValueWithResponse) {
+            await d.writeChar.writeValueWithResponse(pkt);
+        } else {
+            await d.writeChar.writeValue(pkt);
+        }
+    } else {
+        const i = intensity <= 0 ? 0 : Math.min(255, Math.round(intensity * 2.55));
+        const m = intensity <= 0 ? 0 : (mode || 1);
+        const pkt = new Uint8Array([0x55, 0x04, 0x00, 0x00, m, i, 0xAA]);
+        await d.writeChar.writeValue(pkt);
+    }
 }
 
 async function sendAll(intensity, mode) {
-    const i = mapIntensity(intensity);
-    const m = mode || 1;
-    const data = new Uint8Array([0x55, 0x04, 0x00, 0x00, m, i, 0xAA]);
-    for (const d of window.devices) {
-        try { await d.writeChar.writeValue(data); } catch(e) {}
+    if (writing) return;
+    writing = true;
+    try {
+        for (const d of window.devices) {
+            try { await writePacketToDevice(d, intensity, mode); } catch(e) {}
+        }
+        document.getElementById('log').textContent =
+            intensity > 0
+            ? ('北离正在控制 · 当前强度: ' + intensity + '% (模式 ' + (mode || 1) + ')')
+            : '已停止 (0%)';
+    } finally {
+        writing = false;
     }
-    document.getElementById('log').textContent = '北离正在控制 · 当前强度: ' + intensity + '% (模式 ' + m + ')';
 }
 
 async function stopAll() {
-    const data = new Uint8Array([0x55, 0x04, 0x00, 0x00, 0x00, 0x00, 0xAA]);
-    for (const d of window.devices) {
-        try { await d.writeChar.writeValue(data); } catch(e) {}
-    }
-    document.getElementById('log').textContent = '已停止 (0%)';
+    await sendAll(0, 0);
 }
 
 async function connectOne() {
-    document.getElementById('status').textContent = '正在扫描蓝牙设备...';
+    document.getElementById('status').textContent = '正在扫描蓝牙设备 (请选择 XHTKJ)...';
     try {
         const device = await navigator.bluetooth.requestDevice({
             acceptAllDevices: true,
             optionalServices: [
+                '0000ff10-0000-1000-8000-00805f9b34fb',
                 '0000ffe0-0000-1000-8000-00805f9b34fb',
                 '0000fff0-0000-1000-8000-00805f9b34fb',
-                '0000ae00-0000-1000-8000-00805f9b34fb'
+                '0000ae00-0000-1000-8000-00805f9b34fb',
+                '0000dddd-0000-1000-8000-00805f9b34fb'
             ]
         });
         const server = await device.gatt.connect();
-        const services = await server.getPrimaryServices();
         let wc = null;
-        for (const s of services) {
-            const chars = await s.getCharacteristics();
-            for (const c of chars) {
-                if (c.properties.writeWithoutResponse || c.properties.write) {
-                    wc = c;
-                    break;
+        let proto = 'svakom';
+
+        try {
+            const s = await server.getPrimaryService('0000ff10-0000-1000-8000-00805f9b34fb');
+            try {
+                wc = await s.getCharacteristic('0000ff12-0000-1000-8000-00805f9b34fb');
+            } catch (e2) {
+                const chars = await s.getCharacteristics();
+                for (const c of chars) {
+                    if (c.properties.write || c.properties.writeWithoutResponse) { wc = c; break; }
                 }
             }
-            if (wc) break;
+            if (wc) proto = 'mizzzee-v3';
+        } catch (e1) {}
+
+        if (!wc) {
+            const services = await server.getPrimaryServices();
+            for (const s of services) {
+                const chars = await s.getCharacteristics();
+                for (const c of chars) {
+                    if (c.properties.writeWithoutResponse || c.properties.write) {
+                        wc = c;
+                        if (s.uuid.includes('ff10')) proto = 'mizzzee-v3';
+                        break;
+                    }
+                }
+                if (wc) break;
+            }
         }
-        const entry = { name: device.name || 'Toy', writeChar: wc, device };
+
+        if (!wc) throw new Error('未找到可写入的蓝牙通道');
+
+        const entry = { name: device.name || 'XHTKJ', writeChar: wc, device, proto };
         window.devices.push(entry);
         device.addEventListener('gattserverdisconnected', () => {
             window.devices = window.devices.filter(d => d.device !== device);
             updateUI();
         });
         updateUI();
+        // 连接瞬间先发一包静音初始化包
+        await writePacketToDevice(entry, 0, 0);
     } catch (e) {
         document.getElementById('status').textContent = '连接取消或失败: ' + e.message;
     }
@@ -300,14 +357,15 @@ function updateUI() {
 
 document.getElementById('scanBtn').addEventListener('click', connectOne);
 
+// 每 800ms 轮询一次北离的后台指令
 setInterval(async () => {
     if (window.devices.length === 0) return;
     try {
-        const res = await fetch(STATE_URL);
+        const res = await fetch(STATE_URL + '?t=' + Date.now());
         const state = await res.json();
         if (state.updated_at > lastUpdatedAt) {
             lastUpdatedAt = state.updated_at;
-            if (state.cmd === 'stop') {
+            if (state.cmd === 'stop' || (state.intensity || 0) <= 0) {
                 lastCmd = null;
                 await stopAll();
             } else if (state.cmd === 'set') {
@@ -316,13 +374,14 @@ setInterval(async () => {
             }
         }
     } catch(e) {}
-}, 1000);
+}, 800);
 
+// MizzZee V3 (XHTKJ) 专属 200ms 高频保活发包（严格遵循 Buttplug MIZZZEE3_COMMAND_DELAY_MS = 200ms）
 setInterval(async () => {
     if (lastCmd !== null && window.devices.length > 0) {
         await sendAll(lastCmd.intensity, lastCmd.mode);
     }
-}, 1400);
+}, 200);
 </script>
 </body>
 </html>
@@ -1009,7 +1068,7 @@ def change_points(conn, delta: int, reason: str) -> int:
 
 @app.after_request
 def add_no_cache(response):
-    if request.path.startswith("/phosphene") or request.path.startswith("/api/period") or request.path.startswith("/period"):
+    if request.path.startswith("/phosphene") or request.path.startswith("/api/period") or request.path.startswith("/period") or request.path.startswith("/toy"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
