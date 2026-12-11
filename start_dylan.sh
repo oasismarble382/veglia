@@ -9,9 +9,9 @@ echo "=== [2/4] Downloading latest dylan-heartbeat into /app/data/runtime/hb ===
 rm -rf /app/data/runtime/hb/*
 cd /app/data/runtime/hb
 
-wget -T 20 -qO- "https://codeload.github.com/oasismarble382/dylan-heartbeat/tar.gz/refs/heads/main?t=$(date +%s)" | tar xz --strip-components=1 \
-  || wget -T 15 -qO- "https://ghfast.top/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz" | tar xz --strip-components=1 \
-  || wget -T 15 -qO- "https://mirror.ghproxy.com/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz" | tar xz --strip-components=1
+wget -T 15 -qO- "https://ghfast.top/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz?t=$(date +%s)" | tar xz --strip-components=1 \
+  || wget -T 15 -qO- "https://mirror.ghproxy.com/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz?t=$(date +%s)" | tar xz --strip-components=1 \
+  || wget -T 20 -qO- "https://codeload.github.com/oasismarble382/dylan-heartbeat/tar.gz/refs/heads/main?t=$(date +%s)" | tar xz --strip-components=1
 
 echo "=== [3/4] Installing lightweight core dependencies in /app/data/runtime/hb ==="
 npm install --omit=dev --no-audit --no-fund --registry=https://registry.npmmirror.com
