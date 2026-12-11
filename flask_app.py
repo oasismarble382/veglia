@@ -18,7 +18,7 @@ from flask import Flask, request, jsonify, send_file, Response
 app = Flask(__name__)
 
 DEFAULT_KEEP = 5
-VERSION = "1.2.0-pa-mizzzee-gacha"
+VERSION = "1.3.0-pa-auto-cleanup"
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 ACTIVITY_MAX = 30
 GACHA_COST = 10
@@ -1070,7 +1070,25 @@ def get_db():
     return conn
 
 
+def run_auto_cleanup(conn):
+    """自动清理已审核完毕的历史打卡图片与隔日旧任务，防止数据库体积膨胀导致上传卡死"""
+    today_str = now_cst().strftime("%Y-%m-%d")
+    c = conn.cursor()
+    # 1. 已审核通过或已判定失败的任务，图片北离已看过，清空 base64 字符串释放空间
+    c.execute("UPDATE tasks SET proof_image=NULL WHERE status IN ('completed', 'failed') AND proof_image IS NOT NULL AND proof_image != ''")
+    # 2. 已验收完毕的惩罚，同样清空图片
+    c.execute("UPDATE penalties SET proof_image=NULL WHERE status='completed' AND proof_image IS NOT NULL AND proof_image != ''")
+    # 3. 隔日之前已完成/已失败的日常任务直接归档清理（积分流水已永久保存在 ledger 中）
+    c.execute("DELETE FROM tasks WHERE status IN ('completed', 'failed') AND substr(created_at, 1, 10) < ?", (today_str,))
+    # 4. 只保留最近 18 条已完成任务记录，保持页面清爽秒开
+    c.execute("""DELETE FROM tasks WHERE status IN ('completed', 'failed') AND id NOT IN (
+        SELECT id FROM tasks WHERE status IN ('completed', 'failed') ORDER BY id DESC LIMIT 18
+    )""")
+    conn.commit()
+
+
 def run_auto_schedules(conn):
+    run_auto_cleanup(conn)
     now = now_cst()
     today_str = now.strftime("%Y-%m-%d")
     now_hm = now.strftime("%H:%M")
@@ -1118,6 +1136,20 @@ def add_no_cache(response):
     return response
 
 
+@app.route("/phosphene/api/cleanup", methods=["GET", "POST"])
+def phos_manual_cleanup():
+    conn = get_db()
+    run_auto_cleanup(conn)
+    conn.close()
+    try:
+        conn_vac = sqlite3.connect(str(DB_FILE), isolation_level=None)
+        conn_vac.execute("VACUUM")
+        conn_vac.close()
+    except Exception:
+        pass
+    return jsonify({"ok": True, "message": "历史打卡照片与旧任务已彻底清理释放空间"})
+
+
 @app.route("/phosphene/api/overview", methods=["GET"])
 def phos_overview():
     conn = get_db()
@@ -1130,7 +1162,7 @@ def phos_overview():
     tasks = [
         dict(r)
         for r in c.execute(
-            "SELECT id, title, description, kind, difficulty, base_points, proof_type, status, deadline, proof_text, review_reason, created_at, (proof_image IS NOT NULL AND proof_image != '') as has_image FROM tasks ORDER BY id DESC"
+            "SELECT id, title, description, kind, difficulty, base_points, proof_type, status, deadline, proof_text, review_reason, created_at, (proof_image IS NOT NULL AND proof_image != '') as has_image FROM tasks ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'submitted' THEN 1 ELSE 2 END, id DESC"
         ).fetchall()
     ]
     penalties = [
@@ -1399,7 +1431,8 @@ def phos_review_task():
     mult = {"easy": 1, "medium": 2, "hard": 3}.get(row["difficulty"], 1)
     earned = row["base_points"] * mult
     if decision == "approve":
-        c.execute("UPDATE tasks SET status='completed', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
+        # 审核通过后直接清空 proof_image 节省数据库空间
+        c.execute("UPDATE tasks SET status='completed', proof_image=NULL, review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
         new_pts = change_points(conn, earned, f"完成任务：{row['title']}")
         today = now_cst().strftime("%Y-%m-%d")
         last_d = c.execute("SELECT v FROM meta WHERE k='last_checkin'").fetchone()[0]
@@ -1412,8 +1445,9 @@ def phos_review_task():
         new_pts = int(c.execute("SELECT v FROM meta WHERE k='points'").fetchone()[0])
     else:
         penalty = -max(1, earned // 2)
-        c.execute("UPDATE tasks SET status='failed', review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
+        c.execute("UPDATE tasks SET status='failed', proof_image=NULL, review_reason=?, updated_at=? WHERE id=?", (reason, now_str, tid))
         new_pts = change_points(conn, penalty, f"任务失败扣分：{row['title']}")
+    run_auto_cleanup(conn)
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "decision": decision, "points": new_pts})
@@ -1480,9 +1514,10 @@ def phos_review_penalty():
     conn = get_db()
     c = conn.cursor()
     if decision == "approve":
-        c.execute("UPDATE penalties SET status='completed', reason=?, completed_at=? WHERE id=?", (note or "已领罚完毕", now_str, pid))
+        c.execute("UPDATE penalties SET status='completed', proof_image=NULL, reason=?, completed_at=? WHERE id=?", (note or "已领罚完毕", now_str, pid))
     else:
         c.execute("UPDATE penalties SET status='pending', reason=? WHERE id=?", (note or "领罚不够彻底，重来", pid))
+    run_auto_cleanup(conn)
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "decision": decision})
@@ -1632,14 +1667,14 @@ function compressImage(file){
       img.onload = ()=>{
         const canvas = document.createElement('canvas');
         let w = img.width, h = img.height;
-        const maxSide = 960;
+        const maxSide = 720;
         if(w > maxSide || h > maxSide){
           if(w > h){ h = Math.round(h * maxSide / w); w = maxSide; }
           else { w = Math.round(w * maxSide / h); h = maxSide; }
         }
         canvas.width = w; canvas.height = h;
         canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.72));
+        resolve(canvas.toDataURL('image/jpeg', 0.62));
       };
       img.onerror = ()=>resolve(e.target.result);
       img.src = e.target.result;
