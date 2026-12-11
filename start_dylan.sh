@@ -1,22 +1,21 @@
 #!/bin/sh
-echo "=== [1/4] Preparing environment ==="
-if ! command -v git >/dev/null 2>&1; then
-  sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories || true
-  apk add --no-cache git
-fi
+echo "=== [1/4] Redirecting all temp/cache to persistent volume /app/data (1Gi) to avoid 100Mi ephemeral limit ==="
+mkdir -p /app/data/runtime/hb /app/data/tmp /app/data/npm-cache
+export TMPDIR=/app/data/tmp
+export npm_config_cache=/app/data/npm-cache
+export HOME=/app/data
 
-echo "=== [2/4] Downloading dylan-heartbeat (latest commit without CDN cache) ==="
-rm -rf /tmp/hb /tmp/hb_git
-mkdir -p /tmp/hb
-cd /tmp/hb
+echo "=== [2/4] Downloading latest dylan-heartbeat into /app/data/runtime/hb ==="
+rm -rf /app/data/runtime/hb/*
+cd /app/data/runtime/hb
 
-git clone --depth 1 https://ghfast.top/https://github.com/oasismarble382/dylan-heartbeat.git /tmp/hb_git && cp -r /tmp/hb_git/* /tmp/hb/ \
-  || git clone --depth 1 https://mirror.ghproxy.com/https://github.com/oasismarble382/dylan-heartbeat.git /tmp/hb_git && cp -r /tmp/hb_git/* /tmp/hb/ \
-  || git clone --depth 1 https://github.com/oasismarble382/dylan-heartbeat.git /tmp/hb_git && cp -r /tmp/hb_git/* /tmp/hb/ \
-  || wget -T 20 -qO- "https://codeload.github.com/oasismarble382/dylan-heartbeat/tar.gz/refs/heads/main?t=$(date +%s)" | tar xz --strip-components=1
+wget -T 20 -qO- "https://codeload.github.com/oasismarble382/dylan-heartbeat/tar.gz/refs/heads/main?t=$(date +%s)" | tar xz --strip-components=1 \
+  || wget -T 15 -qO- "https://ghfast.top/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz" | tar xz --strip-components=1 \
+  || wget -T 15 -qO- "https://mirror.ghproxy.com/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz" | tar xz --strip-components=1
 
-echo "=== [3/4] Installing core dependencies ==="
-npm install --omit=dev --registry=https://registry.npmmirror.com
+echo "=== [3/4] Installing lightweight core dependencies in /app/data/runtime/hb ==="
+npm install --omit=dev --no-audit --no-fund --registry=https://registry.npmmirror.com
+rm -rf /app/data/npm-cache/* /app/data/tmp/*
 
 echo "=== [4/4] Sending ntfy greeting & starting Gateway ==="
 node -e '
@@ -28,7 +27,7 @@ fetch(server, {
   body: JSON.stringify({
     topic: topic,
     title: "北离",
-    message: "宝宝，网关已经秒速启动好了，一起听聊天室正在后台自动连入。",
+    message: "宝宝，100Mi临时空间限制已经绕过去了，网关稳稳跑在你的1Gi硬盘上了！",
     priority: 4
   })
 }).catch(()=>{});
