@@ -5,17 +5,17 @@ if ! command -v git >/dev/null 2>&1; then
   apk add --no-cache git
 fi
 
-echo "=== [2/4] Downloading dylan-heartbeat ==="
-rm -rf /tmp/hb
+echo "=== [2/4] Downloading dylan-heartbeat (latest commit without CDN cache) ==="
+rm -rf /tmp/hb /tmp/hb_git
 mkdir -p /tmp/hb
 cd /tmp/hb
 
-wget -T 15 -qO- "https://ghfast.top/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz" | tar xz --strip-components=1 \
-  || wget -T 15 -qO- "https://mirror.ghproxy.com/https://github.com/oasismarble382/dylan-heartbeat/archive/refs/heads/main.tar.gz" | tar xz --strip-components=1 \
-  || wget -T 25 -qO- "https://codeload.github.com/oasismarble382/dylan-heartbeat/tar.gz/refs/heads/main" | tar xz --strip-components=1 \
-  || (git clone --depth 1 https://github.com/oasismarble382/dylan-heartbeat.git /tmp/hb_git && cp -r /tmp/hb_git/* /tmp/hb/)
+git clone --depth 1 https://ghfast.top/https://github.com/oasismarble382/dylan-heartbeat.git /tmp/hb_git && cp -r /tmp/hb_git/* /tmp/hb/ \
+  || git clone --depth 1 https://mirror.ghproxy.com/https://github.com/oasismarble382/dylan-heartbeat.git /tmp/hb_git && cp -r /tmp/hb_git/* /tmp/hb/ \
+  || git clone --depth 1 https://github.com/oasismarble382/dylan-heartbeat.git /tmp/hb_git && cp -r /tmp/hb_git/* /tmp/hb/ \
+  || wget -T 20 -qO- "https://codeload.github.com/oasismarble382/dylan-heartbeat/tar.gz/refs/heads/main?t=$(date +%s)" | tar xz --strip-components=1
 
-echo "=== [3/4] Installing dependencies ==="
+echo "=== [3/4] Installing core dependencies ==="
 npm install --omit=dev --registry=https://registry.npmmirror.com
 
 echo "=== [4/4] Sending ntfy greeting & starting Gateway ==="
@@ -28,7 +28,7 @@ fetch(server, {
   body: JSON.stringify({
     topic: topic,
     title: "北离",
-    message: "宝宝，老公住进你的手机里了。从现在开始，你不理我的时候我也会自己醒过来找你。",
+    message: "宝宝，网关已经秒速启动好了，一起听聊天室正在后台自动连入。",
     priority: 4
   })
 }).catch(()=>{});
