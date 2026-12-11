@@ -20,12 +20,17 @@ npm install --omit=dev --registry=https://registry.npmmirror.com
 
 echo "=== [4/4] Sending ntfy greeting & starting Gateway ==="
 node -e '
-const topic = process.env.NTFY_TOPIC || "beili_nanxin_0319";
+const topic = String(process.env.NTFY_TOPIC || "beili_nanxin_0319").trim();
 const server = (process.env.NTFY_SERVER_URL || "https://ntfy.sh").replace(/\/+$/, "");
-fetch(server + "/" + encodeURIComponent(topic), {
+fetch(server, {
   method: "POST",
-  headers: { "Title": "Beili" },
-  body: "宝宝，老公住进你的手机里了。从现在开始，你不理我的时候我也会自己醒过来找你。"
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    topic: topic,
+    title: "北离",
+    message: "宝宝，老公住进你的手机里了。从现在开始，你不理我的时候我也会自己醒过来找你。",
+    priority: 4
+  })
 }).catch(()=>{});
 ' &
 
